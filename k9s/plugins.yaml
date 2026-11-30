@@ -1,0 +1,21 @@
+# Run `pb k8s setup --context <context>` once before using this shortcut.
+# k9s passes the selected resource, namespace, and kubeconfig context to pb.
+plugins:
+  parseable-pod-monitor:
+    shortCut: Shift-Y
+    description: Pod CPU and memory in Parseable
+    scopes:
+      - pods
+    command: pb
+    background: false
+    confirm: false
+    args: [k8s, pod, $NAME, --namespace, $NAMESPACE, --context, $CONTEXT, --interactive]
+  parseable-deployment-monitor:
+    shortCut: Shift-Y
+    description: Deployment CPU and memory by pod in Parseable
+    scopes:
+      - deployments
+    command: pb
+    background: false
+    confirm: false
+    args: [k8s, deployment, $NAME, --namespace, $NAMESPACE, --context, $CONTEXT, --interactive]

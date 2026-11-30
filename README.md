@@ -359,7 +359,23 @@ The pod dashboard shows CPU, memory, resource requests and limits, and HTTP
 request rate, 5xx rate, and latency when those metrics are available.
 Deployment and StatefulSet dashboards show pod series with total, average,
 minimum, and maximum controls. They refresh every 15 seconds; press `r` to
-refresh or `1`–`4` to change the time range. 
+refresh or `1`–`4` to change the time range.
+
+### Open dashboards from k9s
+
+> [!NOTE]
+> Requires Parseable pb CLI v1.0.2 or newer.
+
+Add [the k9s plugin example](k9s/plugins.yaml) as `plugins.yaml` in
+the directory shown by `k9s info`. If you already have plugins, add these two
+entries under your existing `plugins:` key. Run `pb k8s --help` in the shell
+used to start k9s to confirm its `pb` binary includes the Kubernetes commands.
+
+In k9s, select a pod in `:po` or a Deployment in `:deploy`, then press
+`Shift-Y`. Press `q` in the pb dashboard to return to k9s.
+k9s passes the selected name, namespace, and context to pb. See the
+[k9s plugin documentation](https://k9scli.io/topics/plugins/) for plugin
+locations and configuration details.
 
 ## Command Groups
 
