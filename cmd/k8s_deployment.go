@@ -864,51 +864,70 @@ func fetchK8sDeploymentHTTP(request k8sDeploymentRequest) (map[string]k8sPodMetr
 	if err != nil {
 		return nil, nil, nil
 	}
-	countName := catalog.first(
-		"http.server.request.duration.count", "http.server.request.duration_count",
-		"http_server_request_duration_seconds_count", "http.server.duration.count",
-		"http_server_requests_total", "http_requests_total",
-		"parseable_incoming_requests", "parseable_incoming_requests_total", "parseable.incoming.requests",
-	)
-	if countName == "" {
+	selected := catalog.requestCountByPod()
+	if len(selected) == 0 {
 		return nil, nil, nil
 	}
 	rate := func(selector string) string {
 		return "sum by (k8s.pod.name) (rate(" + selector + "[5m]))"
 	}
-	var requests, errors map[string]k8sPodMetric
-	var errorsErr error
+	requests := make(map[string]k8sPodMetric)
+	errors := make(map[string]k8sPodMetric)
 	var duration [3]k8sPodMetric
 	bucketName := catalog.first(
 		"http.server.request.duration.bucket", "http.server.request.duration_bucket",
 		"http_server_request_duration_seconds_bucket", "http.server.duration.bucket",
 	)
-	var group sync.WaitGroup
-	group.Add(1)
-	go func() {
-		defer group.Done()
-		requests, _ = fetchK8sDeploymentExpression(request, rate(k8sDeploymentSelector(request, countName)))
-	}()
-	statusLabel := ""
-	for _, label := range []string{"http.response.status_code", "http.status_code", "status_code", "http_status_code", "status"} {
-		for _, series := range catalog[countName] {
-			if _, ok := series[label]; ok {
-				statusLabel = label
+	for _, countName := range k8sRequestCountNames {
+		used := false
+		for _, name := range selected {
+			if name == countName {
+				used = true
 				break
 			}
 		}
-		if statusLabel != "" {
-			break
+		if !used {
+			continue
+		}
+		found, err := fetchK8sDeploymentExpression(request, rate(k8sDeploymentSelector(request, countName)))
+		if err != nil {
+			continue
+		}
+		for pod, metric := range found {
+			if selected[pod] == countName {
+				requests[pod] = metric
+			}
+		}
+		for _, label := range []string{"http.response.status_code", "http.status_code", "status_code", "http_status_code", "status"} {
+			eligible := make(map[string]bool)
+			for _, series := range catalog[countName] {
+				pod := series["k8s.pod.name"]
+				if selected[pod] == countName {
+					if _, ok := series[label]; ok {
+						eligible[pod] = true
+					}
+				}
+			}
+			if len(eligible) == 0 {
+				continue
+			}
+			selector := strings.TrimSuffix(k8sDeploymentSelector(request, countName), "}") + "," + label + `=~"5.."}`
+			failed, err := fetchK8sDeploymentExpression(request, rate(selector))
+			if err != nil {
+				continue
+			}
+			for pod := range eligible {
+				if metric, ok := requests[pod]; ok {
+					if failure, ok := failed[pod]; ok {
+						errors[pod] = failure
+					} else {
+						errors[pod] = zeroK8sMetric(metric)
+					}
+				}
+			}
 		}
 	}
-	if statusLabel != "" {
-		selector := strings.TrimSuffix(k8sDeploymentSelector(request, countName), "}") + "," + statusLabel + `=~"5.."}`
-		group.Add(1)
-		go func() {
-			defer group.Done()
-			errors, errorsErr = fetchK8sDeploymentExpression(request, rate(selector))
-		}()
-	}
+	var group sync.WaitGroup
 	if bucketName != "" {
 		for i, quantile := range []string{"0.99", "0.95", "0.50"} {
 			group.Add(1)
@@ -925,19 +944,6 @@ func fetchK8sDeploymentHTTP(request k8sDeploymentRequest) (map[string]k8sPodMetr
 	group.Wait()
 	if len(requests) == 0 {
 		return nil, nil, nil
-	}
-	if statusLabel != "" && errorsErr == nil {
-		if errors == nil {
-			errors = make(map[string]k8sPodMetric)
-		}
-		for pod, metric := range requests {
-			if _, ok := errors[pod]; !ok {
-				errors[pod] = k8sPodMetric{
-					times: metric.times, values: make([]float64, len(metric.values)),
-					at: metric.at, windowEnd: metric.windowEnd,
-				}
-			}
-		}
 	}
 	quantiles := make(map[string]k8sPodMetric)
 	for i, name := range []string{"p99", "p95", "p50"} {

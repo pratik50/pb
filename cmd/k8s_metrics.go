@@ -26,6 +26,16 @@ func k8sMetricsClient(profile config.Profile, existing *internalHTTP.HTTPClient)
 // k8sMetricCatalog maps available metric names to their label sets.
 type k8sMetricCatalog map[string][]map[string]string
 
+// Request counters are ordered from OpenTelemetry histograms to common Prometheus counters.
+var k8sRequestCountNames = []string{
+	"http.server.request.duration.count",
+	"http.server.request.duration_count",
+	"http_server_request_duration_seconds_count",
+	"http_server_requests_total",
+	"http_requests_total",
+	"http.server.duration.count",
+}
+
 type k8sPodExtraMetrics struct {
 	cpuRequest, cpuLimit        k8sPodMetric
 	memoryRequest, memoryLimit  k8sPodMetric
@@ -111,6 +121,20 @@ func (catalog k8sMetricCatalog) first(names ...string) string {
 	return ""
 }
 
+// requestCountByPod picks one counter per pod so different exporters can coexist.
+func (catalog k8sMetricCatalog) requestCountByPod() map[string]string {
+	selected := make(map[string]string)
+	for _, name := range k8sRequestCountNames {
+		for _, series := range catalog[name] {
+			pod := series["k8s.pod.name"]
+			if pod != "" && selected[pod] == "" {
+				selected[pod] = name
+			}
+		}
+	}
+	return selected
+}
+
 // fetchK8sPodExtras loads optional resource, network, and HTTP metrics.
 func fetchK8sPodExtras(request k8sPodRequest) (k8sPodExtraMetrics, error) {
 	var extra k8sPodExtraMetrics
@@ -151,11 +175,7 @@ func fetchK8sPodExtras(request k8sPodRequest) (k8sPodExtraMetrics, error) {
 	}
 	group.Wait()
 
-	countName := catalog.first(
-		"http.server.request.duration.count", "http.server.request.duration_count",
-		"http_server_request_duration_seconds_count", "http.server.duration.count",
-		"http_server_requests_total", "http_requests_total",
-	)
+	countName := catalog.first(k8sRequestCountNames...)
 	if countName == "" {
 		return extra, nil
 	}

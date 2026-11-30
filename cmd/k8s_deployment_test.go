@@ -212,7 +212,7 @@ func TestK8sDeploymentRequestsUseAvailableHTTPMetrics(t *testing.T) {
 			if selector := r.URL.Query().Get("match[]"); !strings.Contains(selector, `k8s.pod.name=~"web-[^-]+-[a-z0-9]{5}"`) {
 				t.Errorf("HTTP metric discovery should cover the workload, got %q", selector)
 			}
-			_, _ = w.Write([]byte(`{"status":"success","data":[{"__name__":"http.server.request.duration.count","k8s.pod.name":"web-7f8c9d6b5-abc11","http.response.status_code":"200"},{"__name__":"http.server.request.duration.bucket","k8s.pod.name":"web-7f8c9d6b5-abc11"}]}`))
+			_, _ = w.Write([]byte(`{"status":"success","data":[{"__name__":"http.server.request.duration.count","k8s.pod.name":"web-7f8c9d6b5-abc10","http.response.status_code":"200"},{"__name__":"http.server.request.duration.count","k8s.pod.name":"web-7f8c9d6b5-abc11","http.response.status_code":"200"},{"__name__":"http.server.request.duration.bucket","k8s.pod.name":"web-7f8c9d6b5-abc11"}]}`))
 		case "/prometheus/api/v1/query_range":
 			expression := r.URL.Query().Get("query")
 			if !strings.Contains(expression, `k8s.pod.name=~"web-[^-]+-[a-z0-9]{5}"`) {
@@ -260,6 +260,70 @@ func TestK8sDeploymentRequestsUseAvailableHTTPMetrics(t *testing.T) {
 		if got := lipgloss.Width(line); got > 180 {
 			t.Fatalf("request section line is %d columns wide: %q", got, line)
 		}
+	}
+}
+
+func TestK8sRequestCountPriorityPerPod(t *testing.T) {
+	catalog := k8sMetricCatalog{
+		"http.server.request.duration.count": {
+			{"k8s.pod.name": "payment-1"},
+		},
+		"http_server_request_duration_seconds_count": {
+			{"k8s.pod.name": "payment-2"},
+		},
+		"http_requests_total": {
+			{"k8s.pod.name": "payment-1"},
+			{"k8s.pod.name": "payment-3"},
+		},
+		"parseable_incoming_requests": {
+			{"k8s.pod.name": "payment-4"},
+		},
+	}
+	selected := catalog.requestCountByPod()
+	for pod, want := range map[string]string{
+		"payment-1": "http.server.request.duration.count",
+		"payment-2": "http_server_request_duration_seconds_count",
+		"payment-3": "http_requests_total",
+	} {
+		if got := selected[pod]; got != want {
+			t.Errorf("%s chose %q, want %q", pod, got, want)
+		}
+	}
+	if _, ok := selected["payment-4"]; ok {
+		t.Fatal("Parseable-specific request metric should not be selected")
+	}
+}
+
+func TestK8sDeploymentUsesDifferentRequestCountersPerPod(t *testing.T) {
+	now := time.Now().UTC().Truncate(30 * time.Second).Unix()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/prometheus/api/v1/series":
+			_, _ = w.Write([]byte(`{"status":"success","data":[{"__name__":"http.server.request.duration.count","k8s.pod.name":"payment-0"},{"__name__":"http_requests_total","k8s.pod.name":"payment-0"},{"__name__":"http_requests_total","k8s.pod.name":"payment-1"}]}`))
+		case "/prometheus/api/v1/query_range":
+			expression := r.URL.Query().Get("query")
+			name := "http_requests_total"
+			if strings.Contains(expression, "http.server.request.duration.count") {
+				name = "http.server.request.duration.count"
+			}
+			if name == "http_requests_total" {
+				_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"k8s.pod.name":"payment-0"},"values":[[%d,"99"]]},{"metric":{"k8s.pod.name":"payment-1"},"values":[[%d,"7"]]}]}}`, now, now)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"k8s.pod.name":"payment-0"},"values":[[%d,"3"]]}]}}`, now)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	request := k8sDeploymentRequest{
+		Profile:   config.Profile{URL: server.URL, Username: "admin", Password: "admin"},
+		Mapping:   config.K8sContext{MetricsDataset: "metrics"},
+		Namespace: "shop", Deployment: "payment", Kind: "statefulset", From: "1h",
+	}
+	requests, _, _ := fetchK8sDeploymentHTTP(request)
+	if len(requests) != 2 || requests["payment-0"].latest != 3 || requests["payment-1"].latest != 7 {
+		t.Fatalf("expected one request counter per pod, got %v", requests)
 	}
 }
 
