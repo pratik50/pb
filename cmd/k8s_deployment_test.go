@@ -102,7 +102,7 @@ func TestK8sDeploymentDashboardUsesSeparatePodSeries(t *testing.T) {
 	model := newK8sDeploymentModel(request)
 	model.loading, model.data, model.width, model.height = false, data, 180, 70
 	view := model.View()
-	for _, fragment := range []string{"pods 3", "CPU  /  cores  /  BY POD", "MEMORY  /  MiB  /  BY POD", "demo-7f8c9d6b5-abc11", "demo-7f8c9d6b5-abc12", "demo-7f8c9d6b5-abc13", "auto refresh 15s"} {
+	for _, fragment := range []string{"pods 3", "CPU USAGE  /  CPU  /  BY POD", "MEMORY  /  MiB  /  BY POD", "demo-7f8c9d6b5-abc11", "demo-7f8c9d6b5-abc12", "demo-7f8c9d6b5-abc13", "auto refresh 15s"} {
 		if !strings.Contains(view, fragment) {
 			t.Errorf("deployment view missing %q", fragment)
 		}
@@ -142,7 +142,7 @@ func TestK8sDeploymentDashboardUsesSeparatePodSeries(t *testing.T) {
 	}
 	chart := deploymentChart("CPU", data.cpu, pods, model.aggregate, model.perPod, model.request.From, data.updatedAt, 90, true)
 	chartLines := strings.Split(chart, "\n")
-	if len(chartLines) < 2 || !strings.Contains(chartLines[1], "CPU  /  cores  /  BY POD") || !strings.Contains(chartLines[1], "(1h) UTC") {
+	if len(chartLines) < 2 || !strings.Contains(chartLines[1], "CPU USAGE  /  CPU  /  BY POD") || !strings.Contains(chartLines[1], "(1h) UTC") {
 		t.Fatalf("chart time range should appear beside the title in UTC: %q", chartLines)
 	}
 	balancedLegend := false
@@ -417,13 +417,13 @@ func TestK8sResourceChartsRenderUsageOnly(t *testing.T) {
 	}
 }
 
-func TestK8sCPUSummaryShowsSmallCoreValues(t *testing.T) {
+func TestK8sCPUSummaryShowsCPUUnits(t *testing.T) {
 	at := time.Now()
 	metric := k8sPodMetric{latest: 0.002462, at: at, values: []float64{0.001, 0.002462}, times: []time.Time{at.Add(-time.Minute), at}}
 	request := k8sPodMetric{latest: 0.25, at: at}
 	limit := k8sPodMetric{latest: 1, at: at}
 	view := deploymentSummary("CPU", metric, request, limit, true, 80)
-	for _, text := range []string{"CPU USAGE", "mCPU", "0.002462 cores", "Request: 250 mCPU", "Limit:   1000 mCPU", "0.25%", "of limit used", "▏"} {
+	for _, text := range []string{"CPU USAGE", "0.002462 CPU", "Request: 0.25 CPU", "Limit:   1 CPU", "0.25%", "of limit used", "▏"} {
 		if !strings.Contains(view, text) {
 			t.Fatalf("CPU summary missing %q: %q", text, view)
 		}
@@ -431,7 +431,7 @@ func TestK8sCPUSummaryShowsSmallCoreValues(t *testing.T) {
 	if strings.Index(view, "Request:") > strings.Index(view, "0.25%") || strings.Index(view, "Limit:") > strings.Index(view, "0.25%") {
 		t.Fatalf("request and limit should appear above usage percentage: %q", view)
 	}
-	if !strings.Contains(view, "▁") || !strings.Contains(view, "█") {
+	if !strings.Contains(view, "▁") || !strings.Contains(view, "0.002462 CPU") {
 		t.Fatalf("small CPU usage is unreadable: %q", view)
 	}
 	for _, line := range strings.Split(view, "\n") {

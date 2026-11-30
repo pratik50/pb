@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"github.com/NimbleMarkets/ntcharts/linechart/timeserieslinechart"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mbndr/figlet4go"
 	"github.com/parseablehq/pb/pkg/config"
 	internalHTTP "github.com/parseablehq/pb/pkg/http"
 	"github.com/parseablehq/pb/pkg/ui"
@@ -552,6 +554,17 @@ func aggregateK8sMetric(signals map[string]k8sPodMetric, pods []string, mode str
 	return result
 }
 
+//go:embed fonts/thin_digits.flf
+var k8sNumberFontData []byte
+
+var k8sNumberFont = func() *figlet4go.AsciiRender {
+	font := figlet4go.NewAsciiRender()
+	if err := font.LoadBindataFont(k8sNumberFontData, "thin_digits"); err != nil {
+		return nil
+	}
+	return font
+}()
+
 func deploymentSummary(name string, metric, request, limit k8sPodMetric, cpu bool, width int) string {
 	p := ui.Active
 	accent := p.Accent
@@ -560,13 +573,9 @@ func deploymentSummary(name string, metric, request, limit k8sPodMetric, cpu boo
 	detail := "memory working set"
 	if cpu {
 		accent = p.Active
-		detail = strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.6f", metric.latest), "0"), ".") + " cores"
-		number = fmt.Sprintf("%.3f", metric.latest)
-		readingUnit = "cores"
-		if metric.latest < 0.1 {
-			number = fmt.Sprintf("%.2f", metric.latest*1000)
-			readingUnit = "mCPU"
-		}
+		number = fmt.Sprintf("%.2f", metric.latest)
+		readingUnit = "CPU"
+		detail = strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.6f", metric.latest), "0"), ".") + " CPU"
 	}
 	label := lipgloss.NewStyle().Foreground(accent).Bold(true).Render(strings.ToUpper(name) + " USAGE")
 	muted := lipgloss.NewStyle().Foreground(p.Mute)
@@ -588,8 +597,7 @@ func deploymentSummary(name string, metric, request, limit k8sPodMetric, cpu boo
 	content := strings.Join(left, "\n")
 	amount := func(value float64) string {
 		if cpu {
-			millis := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.3f", value*1000), "0"), ".")
-			return millis + " mCPU"
+			return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.6f", value), "0"), ".") + " CPU"
 		}
 		return fmt.Sprintf("%.1f MiB", value/(1<<20))
 	}
@@ -637,31 +645,24 @@ func deploymentSummary(name string, metric, request, limit k8sPodMetric, cpu boo
 }
 
 func k8sLargeNumber(number string) string {
-	glyphs := map[rune][5]string{
-		'0': {"███", "█ █", "█ █", "█ █", "███"},
-		'1': {"  █", "  █", "  █", "  █", "  █"},
-		'2': {"███", "  █", "███", "█  ", "███"},
-		'3': {"███", "  █", "███", "  █", "███"},
-		'4': {"█ █", "█ █", "███", "  █", "  █"},
-		'5': {"███", "█  ", "███", "  █", "███"},
-		'6': {"███", "█  ", "███", "█ █", "███"},
-		'7': {"███", "  █", "  █", "  █", "  █"},
-		'8': {"███", "█ █", "███", "█ █", "███"},
-		'9': {"███", "█ █", "███", "  █", "███"},
-		'.': {" ", " ", " ", " ", "█"},
+	if k8sNumberFont == nil {
+		return number
 	}
-	lines := make([]string, 5)
-	for _, digit := range number {
-		glyph, ok := glyphs[digit]
-		if !ok {
-			continue
-		}
-		for row := range lines {
-			if lines[row] != "" {
-				lines[row] += " "
-			}
-			lines[row] += glyph[row]
-		}
+	options := figlet4go.NewRenderOptions()
+	options.FontName = "thin_digits"
+	rendered, err := k8sNumberFont.RenderOpts(number, options)
+	if err != nil {
+		return number
+	}
+	lines := strings.Split(strings.TrimSuffix(rendered, "\n"), "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " ")
+	}
+	for len(lines) > 0 && lines[0] == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
 	}
 	return strings.Join(lines, "\n")
 }
@@ -687,14 +688,14 @@ func k8sUsageBar(usage, limit float64, width int, color lipgloss.Color) string {
 
 func deploymentChart(name string, signals map[string]k8sPodMetric, pods []string, mode string, perPod bool, span string, end time.Time, width int, cpu bool) string {
 	if cpu {
-		return k8sResourceChart(name, signals, pods, mode, perPod, span, end, width, "cores", 1, true)
+		return k8sResourceChart(name, signals, pods, mode, perPod, span, end, width, "CPU", 1, true)
 	}
 	return k8sResourceChart(name, signals, pods, mode, perPod, span, end, width, "MiB", 1<<20, true)
 }
 
 func podChart(name string, metric k8sPodMetric, pod, span string, end time.Time, width int, cpu bool) string {
 	if cpu {
-		return k8sResourceChart(name, map[string]k8sPodMetric{pod: metric}, []string{pod}, "total", true, span, end, width, "cores", 1, false)
+		return k8sResourceChart(name, map[string]k8sPodMetric{pod: metric}, []string{pod}, "total", true, span, end, width, "CPU", 1, false)
 	}
 	return k8sResourceChart(name, map[string]k8sPodMetric{pod: metric}, []string{pod}, "total", true, span, end, width, "MiB", 1<<20, false)
 }
@@ -746,6 +747,9 @@ func k8sResourceChart(name string, signals map[string]k8sPodMetric, pods []strin
 		start = end.Add(-duration)
 	}
 	title := strings.ToUpper(name) + "  /  " + unit
+	if unit == "CPU" {
+		title = "CPU USAGE  /  CPU"
+	}
 	if byPod {
 		title += "  /  BY POD"
 	}
@@ -766,7 +770,7 @@ func k8sResourceChart(name string, signals map[string]k8sPodMetric, pods []strin
 		}
 	}
 	padding := max((high-low)*0.12, high*0.04)
-	if unit == "cores" {
+	if unit == "CPU" {
 		low = 0
 	} else {
 		low = max(0, low-padding)
@@ -787,7 +791,7 @@ func k8sResourceChart(name string, signals map[string]k8sPodMetric, pods []strin
 		}),
 		timeserieslinechart.WithYLabelFormatter(func(_ int, value float64) string {
 			switch {
-			case unit == "cores":
+			case unit == "CPU":
 				return fmt.Sprintf("%.4f", value)
 			case value < 10:
 				return fmt.Sprintf("%.1f", value)
@@ -1023,6 +1027,9 @@ func deploymentRequestSection(m k8sDeploymentModel, pods []string, width int) []
 			lipgloss.NewStyle().Foreground(item.color).Bold(true).Render(k8sLargeNumber(item.value)),
 			" "+lipgloss.NewStyle().Foreground(p.Text).Render(item.unit),
 		)
+		if lipgloss.Width(reading) > columnWidth {
+			reading = lipgloss.NewStyle().Foreground(item.color).Bold(true).Render(item.value) + " " + item.unit
+		}
 		content := lipgloss.NewStyle().Foreground(p.Mute).Render(item.label) + "\n" + reading
 		if len(item.metric.values) > 1 {
 			content += "\n\n" + lipgloss.NewStyle().Foreground(item.color).Render(k8sSparkline(item.metric.values, min(36, max(1, columnWidth-2))))

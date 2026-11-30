@@ -228,6 +228,10 @@ func fetchK8sPodMetric(request k8sPodRequest, name string) (k8sPodMetric, error)
 	return fetchK8sPodMetricExpression(request, "sum("+k8sPodSelector(request, name, "")+")")
 }
 
+func fetchK8sPodUsageMetric(request k8sPodRequest, name string) (k8sPodMetric, error) {
+	return fetchK8sPodMetricExpression(request, "avg("+k8sPodSelector(request, name, "")+")")
+}
+
 func k8sPodSelector(request k8sPodRequest, name, extraMatcher string) string {
 	selector := name + `{k8s.pod.name="` + escapeK8sPromQLLabel(request.Pod) + `",k8s.namespace.name="` + escapeK8sPromQLLabel(request.Namespace) + `"`
 	if request.Mapping.ClusterName != "" {
@@ -396,11 +400,11 @@ func (m k8sPodModel) load() tea.Cmd {
 		group.Add(3)
 		go func() {
 			defer group.Done()
-			cpu, cpuErr = fetchK8sPodMetric(request, "k8s.pod.cpu.usage")
+			cpu, cpuErr = fetchK8sPodUsageMetric(request, "k8s.pod.cpu.usage")
 		}()
 		go func() {
 			defer group.Done()
-			memory, memoryErr = fetchK8sPodMetric(request, "k8s.pod.memory.usage")
+			memory, memoryErr = fetchK8sPodUsageMetric(request, "k8s.pod.memory.usage")
 		}()
 		go func() {
 			defer group.Done()

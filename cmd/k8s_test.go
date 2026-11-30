@@ -164,11 +164,11 @@ func TestK8sPodMetricsQueryAndViewWithoutLogs(t *testing.T) {
 		Mapping: config.K8sContext{Profile: "prod", MetricsDataset: "metrics", ClusterName: "cluster-a"},
 		Context: "production", Namespace: "shop", Pod: "payment-123", From: "1h",
 	}
-	metric, err := fetchK8sPodMetric(request, "k8s.pod.memory.usage")
+	metric, err := fetchK8sPodUsageMetric(request, "k8s.pod.memory.usage")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if receivedStream != "metrics" || !strings.Contains(receivedQuery, `k8s.pod.name="payment-123"`) || !strings.Contains(receivedQuery, `k8s.namespace.name="shop"`) || !strings.Contains(receivedQuery, `k8s.cluster.name="cluster-a"`) {
+	if receivedStream != "metrics" || !strings.HasPrefix(receivedQuery, "avg(") || !strings.Contains(receivedQuery, `k8s.pod.name="payment-123"`) || !strings.Contains(receivedQuery, `k8s.namespace.name="shop"`) || !strings.Contains(receivedQuery, `k8s.cluster.name="cluster-a"`) {
 		t.Fatalf("unexpected metrics request: stream=%q query=%q", receivedStream, receivedQuery)
 	}
 	if metric.latest != 209715200 || len(metric.values) != 2 {
