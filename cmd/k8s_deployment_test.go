@@ -263,6 +263,37 @@ func TestK8sDeploymentRequestsUseAvailableHTTPMetrics(t *testing.T) {
 	}
 }
 
+func TestK8sDeploymentErrorsKeepFirstStatusLabelPerPod(t *testing.T) {
+	now := time.Now().UTC().Truncate(30 * time.Second).Unix()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/prometheus/api/v1/series":
+			_, _ = w.Write([]byte(`{"status":"success","data":[{"__name__":"http_requests_total","k8s.pod.name":"web-abc-abc10","http.response.status_code":"500","status":"500"},{"__name__":"http_requests_total","k8s.pod.name":"web-abc-abc11","status":"500"}]}`))
+		case "/prometheus/api/v1/query_range":
+			expression := r.URL.Query().Get("query")
+			result := fmt.Sprintf(`{"metric":{"k8s.pod.name":"web-abc-abc10"},"values":[[%d,"10"]]},{"metric":{"k8s.pod.name":"web-abc-abc11"},"values":[[%d,"10"]]}`, now, now)
+			if strings.Contains(expression, `http.response.status_code=~"5.."`) {
+				result = fmt.Sprintf(`{"metric":{"k8s.pod.name":"web-abc-abc10"},"values":[[%d,"2"]]}`, now)
+			} else if strings.Contains(expression, `status=~"5.."`) {
+				result = fmt.Sprintf(`{"metric":{"k8s.pod.name":"web-abc-abc11"},"values":[[%d,"3"]]}`, now)
+			}
+			_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[%s]}}`, result)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	request := k8sDeploymentRequest{
+		Profile:   config.Profile{URL: server.URL, Username: "admin", Password: "admin"},
+		Mapping:   config.K8sContext{MetricsDataset: "metrics"},
+		Namespace: "shop", Deployment: "web", From: "1h",
+	}
+	_, errors, _ := fetchK8sDeploymentHTTP(request)
+	if errors["web-abc-abc10"].latest != 2 || errors["web-abc-abc11"].latest != 3 {
+		t.Fatalf("a later status label replaced a pod's 5xx rate: %v", errors)
+	}
+}
+
 func TestK8sRequestCountPriorityPerPod(t *testing.T) {
 	catalog := k8sMetricCatalog{
 		"http.server.request.duration.count": {

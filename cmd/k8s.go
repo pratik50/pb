@@ -31,6 +31,7 @@ import (
 	"github.com/parseablehq/pb/pkg/ui"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 // K8sCmd groups the Kubernetes telemetry commands. It does not contact the Kubernetes API.
@@ -51,7 +52,7 @@ var k8sSetupCmd = &cobra.Command{
 var k8sPodCmd = &cobra.Command{
 	Use:     "pod <name>",
 	Short:   "Show a Kubernetes pod's metrics",
-	Example: "  pb k8s pod payment-123 -n shop --context production -i",
+	Example: "  pb k8s pod payment-123 -n shop",
 	Args:    cobra.ExactArgs(1),
 	RunE:    runK8sPod,
 }
@@ -65,7 +66,7 @@ func init() {
 	k8sPodCmd.Flags().String("context", "", "Kubeconfig context configured with pb k8s setup")
 	k8sPodCmd.Flags().StringP("namespace", "n", "", "Pod namespace")
 	k8sPodCmd.Flags().String("from", "15m", "Look back this far (for example 15m or 1h)")
-	k8sPodCmd.Flags().BoolP("interactive", "i", false, "Open interactive pod metrics dashboard")
+	k8sPodCmd.Flags().BoolP("interactive", "i", false, "Open dashboard (automatic on a terminal; kept for compatibility)")
 }
 
 // runK8sSetup saves the Parseable datasets to use for one kubeconfig context.
@@ -152,17 +153,20 @@ func runK8sPod(cmd *cobra.Command, args []string) error {
 	contextName, _ := cmd.Flags().GetString("context")
 	namespace, _ := cmd.Flags().GetString("namespace")
 	from, _ := cmd.Flags().GetString("from")
-	interactive, _ := cmd.Flags().GetBool("interactive")
-	if strings.TrimSpace(contextName) == "" || strings.TrimSpace(namespace) == "" {
-		return newCLIError(ErrorInvalidInput, "--context and --namespace are required", nil)
+	if strings.TrimSpace(namespace) == "" {
+		return newCLIError(ErrorInvalidInput, "--namespace is required", nil)
 	}
 	if _, err := parseTimeStr(from); err != nil {
 		return newCLIError(ErrorInvalidInput, "invalid --from value", err)
 	}
-	if !interactive || !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
-		return newCLIError(ErrorInvalidInput, "pod dashboard requires -i and a terminal", nil)
+	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
+		return newCLIError(ErrorInvalidInput, "pod dashboard requires a terminal", nil)
 	}
 	conf, err := config.ReadConfigFromFile()
+	if err != nil {
+		return err
+	}
+	contextName, err = resolveK8sContext(contextName, conf.K8sContexts)
 	if err != nil {
 		return err
 	}
@@ -177,6 +181,23 @@ func runK8sPod(cmd *cobra.Command, args []string) error {
 	request := k8sPodRequest{Profile: profile, Mapping: mapping, Context: contextName, Namespace: namespace, Pod: args[0], From: from}
 	_, err = tea.NewProgram(newK8sPodModel(request), tea.WithAltScreen()).Run()
 	return err
+}
+
+// resolveK8sContext uses the active kubeconfig context when none was supplied.
+// A single saved pb mapping also works when kubeconfig is unavailable.
+func resolveK8sContext(explicit string, mappings map[string]config.K8sContext) (string, error) {
+	if name := strings.TrimSpace(explicit); name != "" {
+		return name, nil
+	}
+	if kubeConfig, err := clientcmd.NewDefaultClientConfigLoadingRules().Load(); err == nil && kubeConfig.CurrentContext != "" {
+		return kubeConfig.CurrentContext, nil
+	}
+	if len(mappings) == 1 {
+		for name := range mappings {
+			return name, nil
+		}
+	}
+	return "", newCLIError(ErrorInvalidInput, "no active Kubernetes context; pass --context", nil)
 }
 
 type k8sPodRequest struct {
@@ -469,34 +490,18 @@ var _ tea.Model = k8sPodModel{}
 // View renders a scrollable pod dashboard. All values come from Parseable.
 func (m k8sPodModel) View() string {
 	p := ui.Active
-	outerWidth := max(30, m.width)
-	margin := 1
-	if outerWidth >= 60 {
-		margin = 2
-	}
-	width := outerWidth - margin*2
+	width := max(30, m.width)
 	muted := lipgloss.NewStyle().Foreground(p.Mute)
-	strong := lipgloss.NewStyle().Foreground(p.Text).Bold(true)
-	title := muted.Render("POD  ") + strong.Render(truncateK8sLine(m.request.Namespace+"/"+m.request.Pod, max(1, width-7)))
 	updated := "loading"
 	if !m.updatedAt.IsZero() {
-		updated = m.updatedAt.Local().Format("15:04:05 MST")
-	}
-	brand := lipgloss.NewStyle().Foreground(p.Accent).Bold(true).Render("PB  /  KUBERNETES")
-	kind := muted.Render("POD MONITOR")
-	if gap := width - lipgloss.Width(brand) - lipgloss.Width(kind) - 4; gap >= 2 {
-		brand += strings.Repeat(" ", gap) + kind + "  "
+		updated = m.updatedAt.UTC().Format("15:04:05 UTC")
 	}
 	header := []string{
-		brand,
-		"",
-		title,
+		lipgloss.NewStyle().Foreground(p.Accent).Bold(true).Render("PB  /  KUBERNETES  /  POD"),
 	}
-	header = append(header, k8sPodMetadata(width, "PARSEABLE PROFILE", m.request.Mapping.Profile, "KUBE CONTEXT", m.request.Context)...)
-	header = append(header, k8sPodMetadata(width, "NAMESPACE", m.request.Namespace, "UPDATED", updated+"  ·  refresh every 15s")...)
-	header = append(header, "")
+	header = append(header, k8sPodMetadata(m.request, width)...)
+	header = append(header, lipgloss.NewStyle().Width(width).Align(lipgloss.Right).Render(muted.Render("Updated "+updated+"   ·   auto refresh 15s")))
 	header = append(header, strings.Split(podControls(m), "\n")...)
-	header = append(header, "")
 	var body []string
 	if m.loading && m.updatedAt.IsZero() {
 		body = append(body, muted.Render("Loading pod telemetry..."))
@@ -554,26 +559,32 @@ func (m k8sPodModel) View() string {
 		window = append(window, "")
 	}
 	window = append(window, "", footer)
-	return lipgloss.NewStyle().Width(outerWidth).Padding(0, margin).Render(strings.Join(window, "\n"))
+	return lipgloss.NewStyle().Width(width).Render(strings.Join(window, "\n"))
 }
 
-func k8sPodMetadata(width int, firstLabel, firstValue, secondLabel, secondValue string) []string {
+// k8sPodMetadata aligns pod details like the workload dashboard header.
+func k8sPodMetadata(request k8sPodRequest, width int) []string {
 	p := ui.Active
-	label := lipgloss.NewStyle().Foreground(p.Mute)
+	label := lipgloss.NewStyle().Foreground(p.Accent).Bold(true)
 	value := lipgloss.NewStyle().Foreground(p.Text)
-	render := func(name, text string) string {
-		if text == "" {
-			text = "—"
+	field := func(name, content string) string {
+		return label.Render(name+" ") + value.Render(content)
+	}
+	left := []string{field("namespace", request.Namespace), field("pod", request.Pod)}
+	right := []string{field("profile", request.Mapping.Profile), field("context", request.Context)}
+	leftWidth := max(lipgloss.Width(left[0]), lipgloss.Width(left[1]))
+	rightWidth := max(lipgloss.Width(right[0]), lipgloss.Width(right[1]))
+	if leftWidth+rightWidth+3 <= width {
+		return []string{
+			left[0] + strings.Repeat(" ", width-lipgloss.Width(left[0])-lipgloss.Width(right[0])) + right[0],
+			left[1] + strings.Repeat(" ", width-lipgloss.Width(left[1])-lipgloss.Width(right[1])) + right[1],
 		}
-		prefix := name + "  "
-		return label.Render(prefix) + value.Render(truncateK8sLine(text, max(1, width-lipgloss.Width(prefix)-2)))
 	}
-	first := render(firstLabel, firstValue)
-	second := render(secondLabel, secondValue)
-	if lipgloss.Width(first)+lipgloss.Width(second)+4 <= width-2 {
-		return []string{first + "    " + second}
+	stacked := append(left, right...)
+	for i, line := range stacked {
+		stacked[i] = lipgloss.NewStyle().MaxWidth(width).Render(line)
 	}
-	return []string{first, second}
+	return stacked
 }
 
 func podControls(m k8sPodModel) string {

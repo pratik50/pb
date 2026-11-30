@@ -28,7 +28,7 @@ import (
 var k8sDeploymentCmd = &cobra.Command{
 	Use:     "deployment <name>",
 	Short:   "Open a deployment metrics dashboard from Parseable telemetry",
-	Example: "  pb k8s deployment payment -n shop --context production -i",
+	Example: "  pb k8s deployment payment -n shop",
 	Args:    cobra.ExactArgs(1),
 	RunE:    runK8sDeployment,
 }
@@ -37,7 +37,7 @@ var k8sStatefulSetCmd = &cobra.Command{
 	Use:     "statefulset <name>",
 	Aliases: []string{"sts"},
 	Short:   "Open a StatefulSet metrics dashboard from Parseable telemetry",
-	Example: "  pb k8s statefulset database -n shop --context production -i",
+	Example: "  pb k8s statefulset database -n shop",
 	Args:    cobra.ExactArgs(1),
 	RunE:    runK8sDeployment,
 }
@@ -48,8 +48,8 @@ func init() {
 	for _, command := range []*cobra.Command{k8sDeploymentCmd, k8sStatefulSetCmd} {
 		command.Flags().String("context", "", "Kubeconfig context configured with pb k8s setup")
 		command.Flags().StringP("namespace", "n", "", "Workload namespace")
-		command.Flags().String("from", "1h", "Look back this far (15m, 1h, 6h or 24h)")
-		command.Flags().BoolP("interactive", "i", false, "Open the metrics dashboard")
+		command.Flags().String("from", "15m", "Look back this far (15m, 1h, 6h or 24h)")
+		command.Flags().BoolP("interactive", "i", false, "Open dashboard (automatic on a terminal; kept for compatibility)")
 	}
 }
 
@@ -69,17 +69,20 @@ func runK8sDeployment(cmd *cobra.Command, args []string) error {
 	contextName, _ := cmd.Flags().GetString("context")
 	namespace, _ := cmd.Flags().GetString("namespace")
 	from, _ := cmd.Flags().GetString("from")
-	interactive, _ := cmd.Flags().GetBool("interactive")
-	if contextName == "" || namespace == "" {
-		return newCLIError(ErrorInvalidInput, "--context and --namespace are required", nil)
+	if strings.TrimSpace(namespace) == "" {
+		return newCLIError(ErrorInvalidInput, "--namespace is required", nil)
 	}
 	if _, err := parseTimeStr(from); err != nil {
 		return newCLIError(ErrorInvalidInput, "invalid --from value", err)
 	}
-	if !interactive || !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
-		return newCLIError(ErrorInvalidInput, "workload dashboard requires -i and a terminal", nil)
+	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
+		return newCLIError(ErrorInvalidInput, "workload dashboard requires a terminal", nil)
 	}
 	conf, err := config.ReadConfigFromFile()
+	if err != nil {
+		return err
+	}
+	contextName, err = resolveK8sContext(contextName, conf.K8sContexts)
 	if err != nil {
 		return err
 	}
@@ -902,6 +905,9 @@ func fetchK8sDeploymentHTTP(request k8sDeploymentRequest) (map[string]k8sPodMetr
 			eligible := make(map[string]bool)
 			for _, series := range catalog[countName] {
 				pod := series["k8s.pod.name"]
+				if _, resolved := errors[pod]; resolved {
+					continue
+				}
 				if selected[pod] == countName {
 					if _, ok := series[label]; ok {
 						eligible[pod] = true

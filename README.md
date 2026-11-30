@@ -346,10 +346,14 @@ with the value stored in `k8s.cluster.name`.
 Open a metrics dashboard for a pod, Deployment, or StatefulSet:
 
 ```bash
-pb k8s pod payment-123 -n shop --context production -i
-pb k8s deployment payment -n shop --context production -i
-pb k8s statefulset database -n shop --context production -i # or: pb k8s sts
+pb k8s pod payment-123 -n shop
+pb k8s deployment payment -n shop
+pb k8s statefulset database -n shop # or: pb k8s sts
 ```
+
+These commands open the dashboard in a terminal, use the active kubeconfig
+context, and look back 15 minutes by default. Use `--context` or `--from` to
+override those defaults. The existing `-i` flag still works.
 
 The pod dashboard shows CPU, memory, resource requests and limits, and HTTP
 request rate, 5xx rate, and latency when those metrics are available.

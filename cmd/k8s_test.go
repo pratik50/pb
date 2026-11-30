@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -13,6 +14,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/parseablehq/pb/pkg/config"
 	"github.com/spf13/cobra"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
 func TestK8sSetupMapsMetrics(t *testing.T) {
@@ -174,7 +177,7 @@ func TestK8sPodMetricsQueryAndViewWithoutLogs(t *testing.T) {
 	model.loading, model.memory = false, metric
 	model.width = 80
 	view := model.View()
-	for _, fragment := range []string{"MEMORY", "MiB", "POD MONITOR"} {
+	for _, fragment := range []string{"MEMORY", "MiB", "PB  /  KUBERNETES  /  POD"} {
 		if !strings.Contains(view, fragment) {
 			t.Errorf("view missing %q: %q", fragment, view)
 		}
@@ -240,10 +243,17 @@ func TestK8sPodDashboardIgnoresOlderLoad(t *testing.T) {
 }
 
 func TestK8sPodFooterStaysAtBottom(t *testing.T) {
-	model := newK8sPodModel(k8sPodRequest{Namespace: "shop", Pod: "payment-123", From: "1h"})
+	model := newK8sPodModel(k8sPodRequest{Namespace: "shop", Pod: "payment-123", Context: "dev", Mapping: config.K8sContext{Profile: "local"}, From: "1h"})
 	model.loading, model.width, model.height = false, 100, 20
+	model.updatedAt = time.Date(2026, time.November, 30, 6, 4, 12, 0, time.UTC)
 	view := model.View()
 	lines := strings.Split(view, "\n")
+	if !strings.Contains(lines[0], "PB  /  KUBERNETES  /  POD") ||
+		!strings.Contains(lines[1], "namespace shop") || !strings.Contains(lines[1], "profile local") ||
+		!strings.Contains(lines[2], "pod payment-123") || !strings.Contains(lines[2], "context dev") ||
+		!strings.Contains(lines[3], "Updated 06:04:12 UTC   ·   auto refresh 15s") {
+		t.Fatalf("pod header should match workload layout: %q", lines[:4])
+	}
 	if len(lines) != model.height || !strings.Contains(lines[len(lines)-1], "q back") {
 		t.Fatalf("footer should be on the last terminal row: %q", view)
 	}
@@ -376,6 +386,38 @@ func TestK8sHTTPCardsFitTerminalWidth(t *testing.T) {
 			if got := lipgloss.Width(line); got > width {
 				t.Errorf("width %d: card row uses %d columns", width, got)
 			}
+		}
+	}
+}
+
+func TestResolveK8sContext(t *testing.T) {
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	t.Setenv("KUBECONFIG", kubeconfig)
+	mappings := map[string]config.K8sContext{
+		"kind-parseable-box3": {MetricsDataset: "metrics"},
+	}
+	if got, err := resolveK8sContext("explicit", mappings); err != nil || got != "explicit" {
+		t.Fatalf("explicit context = %q, %v", got, err)
+	}
+	if got, err := resolveK8sContext("", mappings); err != nil || got != "kind-parseable-box3" {
+		t.Fatalf("single configured context = %q, %v", got, err)
+	}
+	if err := clientcmd.WriteToFile(clientcmdapi.Config{CurrentContext: "kind-parseable-box3"}, kubeconfig); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := resolveK8sContext("", map[string]config.K8sContext{}); err != nil || got != "kind-parseable-box3" {
+		t.Fatalf("active kubeconfig context = %q, %v", got, err)
+	}
+	if got, err := resolveK8sContext("override", mappings); err != nil || got != "override" {
+		t.Fatalf("override context = %q, %v", got, err)
+	}
+}
+
+func TestK8sDeploymentDefaults(t *testing.T) {
+	for _, command := range []*cobra.Command{k8sDeploymentCmd, k8sStatefulSetCmd} {
+		from, err := command.Flags().GetString("from")
+		if err != nil || from != "15m" {
+			t.Fatalf("%s default range = %q, %v", command.Name(), from, err)
 		}
 	}
 }
