@@ -19,3 +19,12 @@ plugins:
     background: false
     confirm: false
     args: [k8s, deployment, $NAME, --namespace, $NAMESPACE, --context, $CONTEXT, --interactive]
+  parseable-statefulset-monitor:
+    shortCut: Shift-Y
+    description: StatefulSet CPU and memory by pod in Parseable
+    scopes:
+      - statefulsets
+    command: pb
+    background: false
+    confirm: false
+    args: [k8s, statefulset, $NAME, --namespace, $NAMESPACE, --context, $CONTEXT, --interactive]

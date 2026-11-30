@@ -50,7 +50,7 @@ func init() {
 	for _, command := range []*cobra.Command{k8sDeploymentCmd, k8sStatefulSetCmd} {
 		command.Flags().String("context", "", "Kubeconfig context configured with pb k8s setup")
 		command.Flags().StringP("namespace", "n", "", "Workload namespace")
-		command.Flags().String("from", "15m", "Look back this far (15m, 1h, 6h or 24h)")
+		command.Flags().String("from", "10m", "Look back this far (10m, 30m, 1h, 5h or 24h)")
 		command.Flags().BoolP("interactive", "i", false, "Open dashboard (automatic on a terminal; kept for compatibility)")
 	}
 }
@@ -322,8 +322,8 @@ func (m k8sDeploymentModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "q", "esc", "ctrl+c":
 			return m, tea.Quit
-		case "1", "2", "3", "4":
-			m.request.From = map[string]string{"1": "15m", "2": "1h", "3": "6h", "4": "24h"}[msg.String()]
+		case "1", "2", "3", "4", "5":
+			m.request.From = k8sDashboardRanges[msg.String()[0]-'1']
 			m.scroll, m.loading = 0, true
 			m.loadID++
 			return m, m.load()
@@ -425,7 +425,7 @@ func (m k8sDeploymentModel) View() string {
 			body = append(body, lipgloss.NewStyle().Foreground(p.Err).Render(truncateK8sLine(m.data.err.Error(), width)))
 		}
 	}
-	footer := muted.Render(truncateK8sLine("1–4 range   t/a/n/x aggregate   p per-pod   ↑↓ scroll   r refresh   q back", width))
+	footer := muted.Render(truncateK8sLine("1–5 range   t/a/n/x aggregate   p per-pod   ↑↓ scroll   r refresh   q back", width))
 	height := max(8, m.height)
 	if len(header) > height-2 {
 		header = header[:height-2]
@@ -469,7 +469,7 @@ func deploymentControls(m k8sDeploymentModel, width int) string {
 	p := ui.Active
 	border := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(p.Border).Padding(0, 1)
 	var rangeParts []string
-	for _, span := range []string{"15m", "1h", "6h", "24h"} {
+	for _, span := range k8sDashboardRanges {
 		rangeParts = append(rangeParts, deploymentButton(span, m.request.From == span))
 	}
 	left := border.Render(strings.Join(rangeParts, "  "))
@@ -484,7 +484,7 @@ func deploymentControls(m k8sDeploymentModel, width int) string {
 		return lipgloss.JoinHorizontal(lipgloss.Top, left, strings.Repeat(" ", width-lipgloss.Width(left)-lipgloss.Width(right)), right)
 	}
 	if width < lipgloss.Width(right) {
-		return lipgloss.NewStyle().Foreground(p.Mute).Render("1–4 range   t/a/n/x aggregate   p per pod")
+		return lipgloss.NewStyle().Foreground(p.Mute).Render("1–5 range   t/a/n/x aggregate   p per pod")
 	}
 	return left + "\n" + lipgloss.NewStyle().Width(width).Align(lipgloss.Right).Render(right)
 }

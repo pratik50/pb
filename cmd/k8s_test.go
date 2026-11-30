@@ -193,7 +193,7 @@ func TestK8sMetricWindowAndStep(t *testing.T) {
 	for _, test := range []struct {
 		span string
 		step int
-	}{{"15m", 30}, {"1h", 30}, {"6h", 60}, {"24h", 240}} {
+	}{{"10m", 30}, {"30m", 30}, {"1h", 30}, {"5h", 60}, {"24h", 240}} {
 		start, end, err := k8sMetricWindow(test.span)
 		if err != nil {
 			t.Fatal(err)
@@ -208,14 +208,14 @@ func TestK8sMetricWindowAndStep(t *testing.T) {
 }
 
 func TestK8sPodDashboardRangesAndScrolling(t *testing.T) {
-	model := newK8sPodModel(k8sPodRequest{From: "15m"})
+	model := newK8sPodModel(k8sPodRequest{From: "10m"})
 	model.loading = false
 	model.height = 18
 	model.width = 80
 	model.memory = k8sPodMetric{values: []float64{1, 2}, latest: 2, at: time.Now()}
-	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'4'}})
+	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}})
 	if cmd == nil || updated.(k8sPodModel).request.From != "24h" {
-		t.Fatal("4 should load the 24h range")
+		t.Fatal("5 should load the 24h range")
 	}
 	next, _ := model.Update(tea.KeyMsg{Type: tea.KeyDown})
 	model = next.(k8sPodModel)
@@ -225,10 +225,10 @@ func TestK8sPodDashboardRangesAndScrolling(t *testing.T) {
 }
 
 func TestK8sPodDashboardIgnoresOlderLoad(t *testing.T) {
-	model := newK8sPodModel(k8sPodRequest{From: "15m"})
+	model := newK8sPodModel(k8sPodRequest{From: "10m"})
 	changed, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
 	model = changed.(k8sPodModel)
-	if model.loadID != 2 || model.request.From != "1h" {
+	if model.loadID != 2 || model.request.From != "30m" {
 		t.Fatalf("range change did not start a new load: %+v", model)
 	}
 	changed, _ = model.Update(k8sPodLoadedMsg{loadID: 1, cpu: k8sPodMetric{latest: 1}})
@@ -449,7 +449,7 @@ func TestResolveK8sContext(t *testing.T) {
 func TestK8sDeploymentDefaults(t *testing.T) {
 	for _, command := range []*cobra.Command{k8sDeploymentCmd, k8sStatefulSetCmd} {
 		from, err := command.Flags().GetString("from")
-		if err != nil || from != "15m" {
+		if err != nil || from != "10m" {
 			t.Fatalf("%s default range = %q, %v", command.Name(), from, err)
 		}
 	}

@@ -35,10 +35,10 @@ func TestK8sWorkloadPodPatternExcludesOtherWorkloads(t *testing.T) {
 }
 
 func TestK8sDeploymentDashboardIgnoresOlderLoad(t *testing.T) {
-	model := newK8sDeploymentModel(k8sDeploymentRequest{From: "15m"})
+	model := newK8sDeploymentModel(k8sDeploymentRequest{From: "10m"})
 	changed, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
 	model = changed.(k8sDeploymentModel)
-	if model.loadID != 2 || model.request.From != "1h" {
+	if model.loadID != 2 || model.request.From != "30m" {
 		t.Fatalf("range change did not start a new load: %+v", model)
 	}
 	changed, _ = model.Update(k8sDeploymentLoadedMsg{loadID: 1, data: k8sDeploymentData{updatedAt: time.Unix(1, 0)}})

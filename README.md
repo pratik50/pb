@@ -352,14 +352,15 @@ pb k8s statefulset database -n shop # or: pb k8s sts
 ```
 
 These commands open the dashboard in a terminal, use the active kubeconfig
-context, and look back 15 minutes by default. Use `--context` or `--from` to
-override those defaults. The existing `-i` flag still works.
+context, and look back 10 minutes by default. Use `--context` or `--from` to
+override those defaults. The dashboard ranges are 10m, 30m, 1h, 5h, and 24h;
+press `1`–`5` to switch between them. The existing `-i` flag still works.
 
 The pod dashboard shows CPU, memory, resource requests and limits, and HTTP
 request rate, 5xx rate, and latency when those metrics are available.
 Deployment and StatefulSet dashboards show pod series with total, average,
 minimum, and maximum controls. They refresh every 15 seconds; press `r` to
-refresh or `1`–`4` to change the time range.
+refresh.
 
 ### Open dashboards from k9s
 
@@ -367,12 +368,12 @@ refresh or `1`–`4` to change the time range.
 > Requires Parseable pb CLI v1.0.2 or newer.
 
 Add [the k9s plugin example](k9s/plugins.yaml) as `plugins.yaml` in
-the directory shown by `k9s info`. If you already have plugins, add these two
+the directory shown by `k9s info`. If you already have plugins, add these three
 entries under your existing `plugins:` key. Run `pb k8s --help` in the shell
 used to start k9s to confirm its `pb` binary includes the Kubernetes commands.
 
-In k9s, select a pod in `:po` or a Deployment in `:deploy`, then press
-`Shift-Y`. Press `q` in the pb dashboard to return to k9s.
+In k9s, select a pod in `:po`, a Deployment in `:deploy`, or a StatefulSet
+in `:sts`, then press `Shift-Y`. Press `q` in the pb dashboard to return to k9s.
 k9s passes the selected name, namespace, and context to pb. See the
 [k9s plugin documentation](https://k9scli.io/topics/plugins/) for plugin
 locations and configuration details.

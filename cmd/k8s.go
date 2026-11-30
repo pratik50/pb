@@ -57,6 +57,8 @@ var k8sPodCmd = &cobra.Command{
 	RunE:    runK8sPod,
 }
 
+var k8sDashboardRanges = []string{"10m", "30m", "1h", "5h", "24h"}
+
 func init() {
 	K8sCmd.AddCommand(k8sSetupCmd, k8sPodCmd)
 	k8sSetupCmd.Flags().String("context", "", "Kubeconfig context to configure")
@@ -65,7 +67,7 @@ func init() {
 	k8sSetupCmd.Flags().String("cluster-name", "", "Value of k8s.cluster.name when multiple clusters share a dataset")
 	k8sPodCmd.Flags().String("context", "", "Kubeconfig context configured with pb k8s setup")
 	k8sPodCmd.Flags().StringP("namespace", "n", "", "Pod namespace")
-	k8sPodCmd.Flags().String("from", "15m", "Look back this far (for example 15m or 1h)")
+	k8sPodCmd.Flags().String("from", "10m", "Look back this far (10m, 30m, 1h, 5h or 24h)")
 	k8sPodCmd.Flags().BoolP("interactive", "i", false, "Open dashboard (automatic on a terminal; kept for compatibility)")
 }
 
@@ -449,8 +451,8 @@ func (m k8sPodModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.loading, m.metricErr = true, nil
 			m.loadID++
 			return m, m.load()
-		case "1", "2", "3", "4":
-			m.request.From = map[string]string{"1": "15m", "2": "1h", "3": "6h", "4": "24h"}[msg.String()]
+		case "1", "2", "3", "4", "5":
+			m.request.From = k8sDashboardRanges[msg.String()[0]-'1']
 			m.loading, m.metricErr, m.scroll = true, nil, 0
 			m.loadID++
 			return m, m.load()
@@ -553,7 +555,7 @@ func (m k8sPodModel) View() string {
 			body = appendK8sCards(body, requestCards, width)
 		}
 	}
-	footerText := "1–4 range   ↑↓ scroll   r refresh   q back"
+	footerText := "1–5 range   ↑↓ scroll   r refresh   q back"
 	footer := muted.Render(truncateK8sLine(footerText, width))
 	height := max(6, m.height)
 	if len(header) > height-2 {
@@ -598,10 +600,10 @@ func k8sPodMetadata(request k8sPodRequest, width int) []string {
 
 func podControls(m k8sPodModel) string {
 	var ranges []string
-	for _, span := range []string{"15m", "1h", "6h", "24h"} {
+	for _, span := range k8sDashboardRanges {
 		ranges = append(ranges, deploymentButton(span, m.request.From == span))
 	}
-	return lipgloss.JoinHorizontal(lipgloss.Top, ranges[0], " ", ranges[1], " ", ranges[2], " ", ranges[3])
+	return strings.Join(ranges, " ")
 }
 
 func k8sSignalCard(name string, metric k8sPodMetric, width int, span string, end time.Time, unit string) string {
