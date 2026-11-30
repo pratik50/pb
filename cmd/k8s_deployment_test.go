@@ -326,12 +326,17 @@ func TestK8sRequestCountPriorityPerPod(t *testing.T) {
 }
 
 func TestK8sDeploymentUsesDifferentRequestCountersPerPod(t *testing.T) {
-	now := time.Now().UTC().Truncate(30 * time.Second).Unix()
+	windowEnd := time.Date(2026, time.November, 30, 6, 0, 0, 0, time.UTC)
+	windowStart := windowEnd.Add(-6 * time.Hour)
+	now := windowEnd.Unix()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/prometheus/api/v1/series":
 			_, _ = w.Write([]byte(`{"status":"success","data":[{"__name__":"http.server.request.duration.count","k8s.pod.name":"payment-0"},{"__name__":"http_requests_total","k8s.pod.name":"payment-0"},{"__name__":"http_requests_total","k8s.pod.name":"payment-1"}]}`))
 		case "/prometheus/api/v1/query_range":
+			if got := r.URL.Query(); got.Get("start") != windowStart.Format(time.RFC3339) || got.Get("end") != windowEnd.Format(time.RFC3339) || got.Get("step") != "60" {
+				t.Errorf("request counter used a different time grid: %s", r.URL.String())
+			}
 			expression := r.URL.Query().Get("query")
 			name := "http_requests_total"
 			if strings.Contains(expression, "http.server.request.duration.count") {
@@ -350,11 +355,15 @@ func TestK8sDeploymentUsesDifferentRequestCountersPerPod(t *testing.T) {
 	request := k8sDeploymentRequest{
 		Profile:   config.Profile{URL: server.URL, Username: "admin", Password: "admin"},
 		Mapping:   config.K8sContext{MetricsDataset: "metrics"},
-		Namespace: "shop", Deployment: "payment", Kind: "statefulset", From: "1h",
+		Namespace: "shop", Deployment: "payment", Kind: "statefulset", From: "6h",
+		windowStart: windowStart, windowEnd: windowEnd,
 	}
 	requests, _, _ := fetchK8sDeploymentHTTP(request)
 	if len(requests) != 2 || requests["payment-0"].latest != 3 || requests["payment-1"].latest != 7 {
 		t.Fatalf("expected one request counter per pod, got %v", requests)
+	}
+	if total := aggregateK8sMetric(requests, []string{"payment-0", "payment-1"}, "total").latest; total != 10 {
+		t.Fatalf("expected both pods in the workload total, got %v", total)
 	}
 }
 

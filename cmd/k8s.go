@@ -201,13 +201,14 @@ func resolveK8sContext(explicit string, mappings map[string]config.K8sContext) (
 }
 
 type k8sPodRequest struct {
-	Profile   config.Profile
-	client    *internalHTTP.HTTPClient
-	Mapping   config.K8sContext
-	Context   string
-	Namespace string
-	Pod       string
-	From      string
+	Profile                config.Profile
+	client                 *internalHTTP.HTTPClient
+	Mapping                config.K8sContext
+	Context                string
+	Namespace              string
+	Pod                    string
+	From                   string
+	windowStart, windowEnd time.Time
 }
 
 // k8sPodMetric keeps sample times alongside values so charts retain gaps.
@@ -241,9 +242,13 @@ func k8sPodSelector(request k8sPodRequest, name, extraMatcher string) string {
 // fetchK8sPodMetricExpression reads one pod's PromQL series from Parseable.
 func fetchK8sPodMetricExpression(request k8sPodRequest, expression string) (k8sPodMetric, error) {
 	var metric k8sPodMetric
-	start, end, err := k8sMetricWindow(request.From)
-	if err != nil {
-		return metric, err
+	start, end := request.windowStart, request.windowEnd
+	if end.IsZero() {
+		var err error
+		start, end, err = k8sMetricWindow(request.From)
+		if err != nil {
+			return metric, err
+		}
 	}
 	metric.windowEnd = end
 	params := url.Values{}

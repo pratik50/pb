@@ -212,18 +212,22 @@ statusLabels:
 		}
 	}
 	if extra.latency.at.IsZero() {
-		sumName := catalog.first(
+		for _, sumName := range []string{
 			"http.server.request.duration.sum", "http.server.request.duration_sum",
 			"http_server_request_duration_seconds_sum", "http.server.duration.sum",
-		)
-		if sumName != "" {
-			expression := "sum(rate(" + k8sPodSelector(request, sumName, "") + "[5m])) / sum(rate(" + k8sPodSelector(request, countName, "") + "[5m]))"
+		} {
+			durationCountName := strings.TrimSuffix(sumName, "sum") + "count"
+			if catalog.first(sumName) == "" || catalog.first(durationCountName) == "" {
+				continue
+			}
+			expression := "sum(rate(" + k8sPodSelector(request, sumName, "") + "[5m])) / sum(rate(" + k8sPodSelector(request, durationCountName, "") + "[5m]))"
 			extra.latency, _ = fetchK8sPodMetricExpression(request, expression)
 			if !extra.latency.at.IsZero() {
 				extra.latencyTitle = "Latency avg"
 				if !strings.Contains(sumName, "http.server.duration") {
 					extra.latency = scaleK8sMetric(extra.latency, 1000)
 				}
+				break
 			}
 		}
 	}

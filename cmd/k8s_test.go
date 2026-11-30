@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -310,6 +311,38 @@ func TestK8sPodOptionalMetricsOnlyRenderWhenAvailable(t *testing.T) {
 		if !strings.Contains(view, fragment) {
 			t.Errorf("dashboard missing %q", fragment)
 		}
+	}
+}
+
+func TestK8sPodAverageLatencyUsesMatchingDurationCount(t *testing.T) {
+	now := time.Now().UTC().Truncate(30 * time.Second).Unix()
+	var latencyQuery string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/prometheus/api/v1/series":
+			_, _ = w.Write([]byte(`{"status":"success","data":[{"__name__":"http_requests_total"},{"__name__":"http.server.duration.sum"},{"__name__":"http.server.duration.count"}]}`))
+		case "/prometheus/api/v1/query_range":
+			expression := r.URL.Query().Get("query")
+			if strings.Contains(expression, " / ") {
+				latencyQuery = expression
+			}
+			_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[%d,"0.5"]]}]}}`, now)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	request := k8sPodRequest{
+		Profile: config.Profile{URL: server.URL, Username: "admin", Password: "admin"},
+		Mapping: config.K8sContext{MetricsDataset: "metrics"},
+		Pod:     "pod", Namespace: "shop", From: "1h",
+	}
+	extra, err := fetchK8sPodExtras(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if extra.latencyTitle != "Latency avg" || !strings.Contains(latencyQuery, "http.server.duration.count") || strings.Contains(latencyQuery, "http_requests_total") {
+		t.Fatalf("average latency must use the matching duration count, query=%q, title=%q", latencyQuery, extra.latencyTitle)
 	}
 }
 

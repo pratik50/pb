@@ -54,14 +54,15 @@ func init() {
 }
 
 type k8sDeploymentRequest struct {
-	Profile    config.Profile
-	client     *internalHTTP.HTTPClient
-	Mapping    config.K8sContext
-	Context    string
-	Namespace  string
-	Deployment string
-	Kind       string
-	From       string
+	Profile                config.Profile
+	client                 *internalHTTP.HTTPClient
+	Mapping                config.K8sContext
+	Context                string
+	Namespace              string
+	Deployment             string
+	Kind                   string
+	From                   string
+	windowStart, windowEnd time.Time
 }
 
 // runK8sDeployment opens the same dashboard for a Deployment or StatefulSet.
@@ -122,9 +123,13 @@ func fetchK8sDeploymentSignal(request k8sDeploymentRequest, name string) (map[st
 
 // fetchK8sDeploymentExpression keeps a separate time series for each pod.
 func fetchK8sDeploymentExpression(request k8sDeploymentRequest, expression string) (map[string]k8sPodMetric, error) {
-	start, end, err := k8sMetricWindow(request.From)
-	if err != nil {
-		return nil, err
+	start, end := request.windowStart, request.windowEnd
+	if end.IsZero() {
+		var err error
+		start, end, err = k8sMetricWindow(request.From)
+		if err != nil {
+			return nil, err
+		}
 	}
 	params := url.Values{}
 	params.Set("query", expression)
@@ -205,6 +210,12 @@ type k8sDeploymentData struct {
 func loadK8sDeployment(request k8sDeploymentRequest) k8sDeploymentData {
 	request.client = k8sMetricsClient(request.Profile, request.client)
 	var data k8sDeploymentData
+	if request.windowEnd.IsZero() {
+		request.windowStart, request.windowEnd, data.err = k8sMetricWindow(request.From)
+		if data.err != nil {
+			return data
+		}
+	}
 	var errorsBySignal [6]error
 	tasks := []struct {
 		name string
@@ -859,9 +870,16 @@ func k8sChartSegments(metric k8sPodMetric, start, end time.Time, scale float64) 
 
 // fetchK8sDeploymentHTTP reads request, 5xx, and duration signals when available.
 func fetchK8sDeploymentHTTP(request k8sDeploymentRequest) (map[string]k8sPodMetric, map[string]k8sPodMetric, map[string]k8sPodMetric) {
+	if request.windowEnd.IsZero() {
+		var err error
+		request.windowStart, request.windowEnd, err = k8sMetricWindow(request.From)
+		if err != nil {
+			return nil, nil, nil
+		}
+	}
 	podRequest := k8sPodRequest{
 		Profile: request.Profile, client: request.client, Mapping: request.Mapping, Context: request.Context,
-		Namespace: request.Namespace, From: request.From,
+		Namespace: request.Namespace, From: request.From, windowStart: request.windowStart, windowEnd: request.windowEnd,
 	}
 	catalog, err := fetchK8sMetricCatalog(podRequest, k8sDeploymentSelector(request, ""))
 	if err != nil {
