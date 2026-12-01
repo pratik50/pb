@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -134,6 +135,7 @@ type builderLabelsMsg struct {
 	errMsg string
 }
 type builderValuesMsg struct {
+	id     uint64
 	metric string // context for cache keying
 	label  string // context for cache keying
 	items  []string
@@ -200,25 +202,33 @@ type PromqlModel struct {
 	cacheValues  map[string]map[string][]string // metric → label → values
 
 	// query builder — 3-column panel (metrics | labels | values)
-	builderCol             int
-	builderMetric          string
-	builderLabel           string
-	builderValue           string
-	builderMetrics         []string
-	builderLabels          []string
-	builderValues          []string
-	builderMetricsFiltered []string
-	builderLabelsFiltered  []string
-	builderValuesFiltered  []string
-	builderMetricsIdx      int
-	builderLabelsIdx       int
-	builderValuesIdx       int
-	builderMetricsLoading  bool
-	builderLabelsLoading   bool
-	builderValuesLoading   bool
-	builderFilter          textinput.Model
-	cancelLabels           context.CancelFunc
-	cancelValues           context.CancelFunc
+	builderCol              int
+	builderDraft            string
+	builderOriginal         string
+	builderMetric           string
+	builderLabel            string
+	builderValue            string
+	builderMetrics          []string
+	builderLabels           []string
+	builderValues           []string
+	builderMetricsFiltered  []string
+	builderLabelsFiltered   []string
+	builderValuesFiltered   []string
+	builderSelectedValues   map[string]bool
+	builderValuesLabel      string
+	builderInitialValue     string
+	builderValuesFailed     bool
+	builderSelectionTouched bool
+	builderMetricsIdx       int
+	builderLabelsIdx        int
+	builderValuesIdx        int
+	builderMetricsLoading   bool
+	builderLabelsLoading    bool
+	builderValuesLoading    bool
+	builderValuesID         uint64
+	builderFilter           textinput.Model
+	cancelLabels            context.CancelFunc
+	cancelValues            context.CancelFunc
 
 	queryMode string
 }
@@ -606,6 +616,9 @@ func (m PromqlModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case builderValuesMsg:
+		if msg.id != m.builderValuesID {
+			return m, nil
+		}
 		m.builderValuesLoading = false
 		m.cancelValues = nil
 		// cache non-sentinel results (sentinel = "(any)" label short-circuit returns empty metric/label)
@@ -621,7 +634,7 @@ func (m PromqlModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// update display only when the arrival still matches what the user is viewing
 		curMetric := m.builderCurrentMetric()
 		curLabel := m.builderCurrentLabel()
-		if msg.metric != "" && (msg.metric != curMetric || msg.label != curLabel) {
+		if m.overlay != overlayBuilder || m.builderCol != 2 || msg.metric != curMetric || msg.label != curLabel {
 			return m, nil
 		}
 		values := append([]string{"(any)"}, msg.items...)
@@ -630,7 +643,15 @@ func (m PromqlModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.builderValues = values
 		m.builderValuesFiltered = values
+		m.builderValuesLabel = curLabel
+		m.builderValuesFailed = msg.errMsg != ""
+		m.builderSelectedValues = builderSelectedValues(m.builderDraft, curLabel, msg.items)
+		m.builderSelectionTouched = false
 		m.builderValuesIdx = 0
+		if len(values) > 1 {
+			m.builderValuesIdx = 1
+		}
+		m.builderInitialValue = m.builderCurrentValue()
 		return m, nil
 
 	case PromqlFetchData:
@@ -720,20 +741,88 @@ func (m PromqlModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.overlay == overlayBuilder {
 			switch msg.Type {
 			case tea.KeyEsc:
+				if m.cancelValues != nil {
+					m.cancelValues()
+					m.cancelValues = nil
+				}
+				m.builderValuesID++
+				m.query.SetValue(m.builderOriginal)
+				m.query.CursorEnd()
 				m.overlay = overlayNone
 				m.builderFilter.SetValue("")
 				m.builderFilter.Blur()
 				m.focusSelected()
 				return m, nil
 
-			// Ctrl+R inside builder: build expression with current selections and run immediately.
+			case tea.KeyCtrlN:
+				original := m.builderOriginal
+				m.builderValuesID++
+				if m.cancelValues != nil {
+					m.cancelValues()
+				}
+				if m.cancelLabels != nil {
+					m.cancelLabels()
+				}
+				m.query.SetValue("")
+				cmd := m.openBuilderOverlay()
+				m.builderOriginal = original
+				m.status.Info = "new query; choose a metric"
+				return m, cmd
+
+			case tea.KeyCtrlX:
+				if m.builderCol != 1 && m.builderCol != 2 {
+					return m, nil
+				}
+				label := m.builderCurrentLabel()
+				if label == "" || label == "(any)" {
+					return m, nil
+				}
+				updated, err := removeBuilderMatcher(m.builderDraft, m.builderMetric, label)
+				if err != nil {
+					m.status.Error = err.Error()
+					return m, nil
+				}
+				if updated == m.builderDraft {
+					m.status.Info = "label is not in the query"
+					return m, nil
+				}
+				m.builderDraft = updated
+				m.query.SetValue(updated)
+				m.query.CursorEnd()
+				m.builderSelectedValues = nil
+				m.builderValuesLabel = ""
+				m.builderInitialValue = ""
+				m.builderValuesFailed = false
+				m.builderSelectionTouched = false
+				m.builderValues, m.builderValuesFiltered = nil, nil
+				m.builderValuesIdx = 0
+				if m.cancelValues != nil {
+					m.cancelValues()
+					m.cancelValues = nil
+				}
+				m.builderCol = 1
+				m.status.Info = "label removed; choose another or press Ctrl+R to run"
+				return m, nil
+
+			// Ctrl+R also applies the selected value if Enter was not pressed first.
 			case tea.KeyCtrlR:
-				expr := buildPromqlExpr(m.builderCurrentMetric(), m.builderCurrentLabel(), m.builderCurrentValue())
-				newM, cmd := m.runQueryFromBuilder(expr)
+				if m.builderDraft == "" {
+					m.builderDraft = buildPromqlExpr(m.builderCurrentMetric(), "", "")
+				}
+				if m.builderCol == 0 && m.builderCurrentMetric() != "" && m.builderCurrentMetric() != m.builderMetric {
+					m.builderMetric = m.builderCurrentMetric()
+					m.builderDraft = buildPromqlExpr(m.builderMetric, "", "")
+				}
+				if m.builderCol == 2 {
+					if err := m.addSelectedBuilderFilter(false); err != nil {
+						m.status.Error = err.Error()
+						return m, nil
+					}
+				}
+				newM, cmd := m.runQueryFromBuilder(m.builderDraft)
 				return newM, cmd
 
-			// Enter: wizard progression — each column confirms the selection and moves to the next.
-			// On the final column (Values) it also runs the query.
+			// Enter selects a metric or adds a filter; Ctrl+R runs the result.
 			case tea.KeyEnter:
 				switch m.builderCol {
 				case 0:
@@ -741,45 +830,31 @@ func (m PromqlModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if metric == "" {
 						return m, nil
 					}
-					m.builderMetric = metric
-					m.builderLabels, m.builderLabelsFiltered = nil, nil
-					m.builderValues, m.builderValuesFiltered = nil, nil
-					m.builderLabelsIdx, m.builderValuesIdx = 0, 0
-					m.builderCol = 1
-					m.builderFilter.SetValue("")
-					if m.cancelLabels != nil {
-						m.cancelLabels()
+					if metric != m.builderMetric || m.builderDraft == "" {
+						m.builderDraft = buildPromqlExpr(metric, "", "")
 					}
-					// cache hit — show instantly
-					if labels, ok := m.cacheLabels[metric]; ok {
-						full := append([]string{"(any)"}, labels...)
-						m.builderLabels = full
-						m.builderLabelsFiltered = full
-						m.builderLabelsIdx = 1
-						m.builderLabelsLoading = false
-						m.cancelLabels = nil
-						return m, nil
-					}
-					m.builderLabelsLoading = true
-					ctx, cancel := context.WithCancel(context.Background())
-					m.cancelLabels = cancel
-					return m, fetchBuilderLabelsCtx(ctx, m.profile, m.dataset, metric, m.timeRange.StartValueUtc(), m.timeRange.EndValueUtc())
+					return m, m.selectBuilderMetric(metric)
 
-				case 1: // confirm label → fetch values → move to Values column (or run if "(any)")
+				case 1: // choose a label and then its value
 					label := m.builderCurrentLabel()
 					m.builderLabel = label
 					m.builderFilter.SetValue("")
 					if label == "" || label == "(any)" {
-						expr := buildPromqlExpr(m.builderCurrentMetric(), "", "")
-						newM, cmd := m.runQueryFromBuilder(expr)
+						newM, cmd := m.runQueryFromBuilder(m.builderDraft)
 						return newM, cmd
 					}
 					m.builderValues, m.builderValuesFiltered = nil, nil
+					m.builderSelectedValues = nil
+					m.builderValuesLabel = label
+					m.builderInitialValue = ""
+					m.builderValuesFailed = false
+					m.builderSelectionTouched = false
 					m.builderValuesIdx = 0
 					m.builderCol = 2
 					if m.cancelValues != nil {
 						m.cancelValues()
 					}
+					m.builderValuesID++
 					// cache hit
 					if m.cacheValues != nil {
 						if metricVals, ok := m.cacheValues[m.builderCurrentMetric()]; ok {
@@ -787,7 +862,13 @@ func (m PromqlModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 								full := append([]string{"(any)"}, vals...)
 								m.builderValues = full
 								m.builderValuesFiltered = full
-								m.builderValuesIdx = 1
+								m.builderValuesLabel = label
+								m.builderSelectedValues = builderSelectedValues(m.builderDraft, label, vals)
+								m.builderValuesIdx = 0
+								if len(vals) > 0 {
+									m.builderValuesIdx = 1
+								}
+								m.builderInitialValue = m.builderCurrentValue()
 								m.builderValuesLoading = false
 								m.cancelValues = nil
 								return m, nil
@@ -797,23 +878,38 @@ func (m PromqlModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.builderValuesLoading = true
 					ctx2, cancel2 := context.WithCancel(context.Background())
 					m.cancelValues = cancel2
-					return m, fetchBuilderValuesCtx(ctx2, m.profile, m.dataset, m.builderCurrentMetric(), label, m.timeRange.StartValueUtc(), m.timeRange.EndValueUtc())
+					return m, fetchBuilderValuesCtx(ctx2, m.profile, m.dataset, m.builderCurrentMetric(), label, m.timeRange.StartValueUtc(), m.timeRange.EndValueUtc(), m.builderValuesID)
 
 				case 2:
-					expr := buildPromqlExpr(m.builderCurrentMetric(), m.builderCurrentLabel(), m.builderCurrentValue())
-					newM, cmd := m.runQueryFromBuilder(expr)
-					return newM, cmd
+					if err := m.addSelectedBuilderFilter(true); err != nil {
+						m.status.Error = err.Error()
+						return m, nil
+					}
+					m.builderCol = 1
+					m.builderFilter.SetValue("")
+					m.builderLabelsFiltered = m.builderLabels
+					m.builderValues, m.builderValuesFiltered = nil, nil
+					m.builderSelectedValues = nil
+					m.builderValuesLabel = ""
+					m.builderInitialValue = ""
+					m.builderValuesFailed = false
+					m.builderSelectionTouched = false
+					m.builderValuesIdx = 0
+					m.status.Info = "filter added; choose another label or press Ctrl+R to run"
+					return m, nil
 				}
 				return m, nil
 
 			case tea.KeyTab:
 				m.builderCol = (m.builderCol + 1) % 3
 				m.builderFilter.SetValue("")
+				m.restoreCachedBuilderValues()
 				return m, nil
 
 			case tea.KeyShiftTab:
 				m.builderCol = (m.builderCol + 2) % 3
 				m.builderFilter.SetValue("")
+				m.restoreCachedBuilderValues()
 				return m, nil
 
 			case tea.KeyUp:
@@ -849,6 +945,19 @@ func (m PromqlModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 				return m, nil
+
+			case tea.KeyCtrlT:
+				if m.builderCol == 2 && len(m.builderValuesFiltered) > 0 && m.builderValuesIdx != 0 {
+					m.toggleBuilderValue()
+				}
+				return m, nil
+
+			case tea.KeySpace:
+				if m.builderCol == 2 && m.builderFilter.Value() == "" && len(m.builderValuesFiltered) > 0 && m.builderValuesIdx != 0 {
+					m.toggleBuilderValue()
+					return m, nil
+				}
+				fallthrough
 
 			default:
 				prev := m.builderFilter.Value()
@@ -1131,6 +1240,11 @@ func (m PromqlModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // runQueryFromBuilder sets the expression, switches to code mode, closes the
 // builder overlay, and fires the query.
 func (m *PromqlModel) runQueryFromBuilder(expr string) (PromqlModel, tea.Cmd) {
+	if m.cancelValues != nil {
+		m.cancelValues()
+		m.cancelValues = nil
+	}
+	m.builderValuesID++
 	if expr != "" {
 		m.query.SetValue(expr)
 		m.query.CursorEnd()
@@ -1160,18 +1274,146 @@ func (m *PromqlModel) runQueryFromBuilder(expr string) (PromqlModel, tea.Cmd) {
 			m.timeRange.StartValueUtc(), m.timeRange.EndValueUtc(), m.mode, m.timeRange.DisplayMode()))
 }
 
+func (m *PromqlModel) addSelectedBuilderFilter(explicit bool) error {
+	if m.builderValuesFailed {
+		return fmt.Errorf("label values could not be loaded; retry or edit in Code mode")
+	}
+	label := m.builderCurrentLabel()
+	if label == "" || label == "(any)" || len(m.builderValuesFiltered) == 0 || m.builderValuesLabel != label {
+		return fmt.Errorf("select a label and value first")
+	}
+	var values []string
+	if !m.builderSelectionTouched && builderHasMatcher(m.builderDraft, label) {
+		if len(m.builderValues) == 1 && !explicit {
+			return nil
+		}
+		if !explicit && m.builderCurrentValue() == m.builderInitialValue {
+			return nil
+		}
+		if explicit && m.builderCurrentValue() != "(any)" && (m.builderSelectedValues[m.builderCurrentValue()] || len(m.builderSelectedValues) > 1 && m.builderCurrentValue() == m.builderInitialValue) {
+			return nil
+		}
+	}
+	if m.builderSelectionTouched {
+		for _, value := range m.builderValues[1:] {
+			if m.builderSelectedValues[value] {
+				values = append(values, value)
+			}
+		}
+		var unavailable []string
+		for value, selected := range m.builderSelectedValues {
+			if selected && !slices.Contains(m.builderValues[1:], value) {
+				unavailable = append(unavailable, value)
+			}
+		}
+		sort.Strings(unavailable)
+		values = append(values, unavailable...)
+	} else {
+		if m.builderValuesIdx == 0 {
+			values = nil
+		} else {
+			values = []string{m.builderCurrentValue()}
+		}
+	}
+	if len(values) == 0 && (m.builderSelectionTouched || m.builderValuesIdx != 0) {
+		return fmt.Errorf("select at least one value")
+	}
+	updated, err := addBuilderMatchers(m.builderDraft, m.builderMetric, label, values)
+	if err != nil {
+		return err
+	}
+	m.builderDraft = updated
+	m.query.SetValue(updated)
+	m.query.CursorEnd()
+	m.status.Error = ""
+	return nil
+}
+
+func (m *PromqlModel) toggleBuilderValue() {
+	if m.builderSelectedValues == nil {
+		m.builderSelectedValues = make(map[string]bool)
+	}
+	value := m.builderCurrentValue()
+	m.builderSelectedValues[value] = !m.builderSelectedValues[value]
+	m.builderSelectionTouched = true
+}
+
+func (m *PromqlModel) restoreCachedBuilderValues() {
+	if m.builderCol != 2 {
+		return
+	}
+	label := m.builderCurrentLabel()
+	selectedValue := m.builderCurrentValue()
+	if label == m.builderValuesLabel && len(m.builderValues) > 0 {
+		m.builderValuesFiltered = m.builderValues
+		if index := slices.Index(m.builderValuesFiltered, selectedValue); index >= 0 {
+			m.builderValuesIdx = index
+		}
+		return
+	}
+	m.builderValues, m.builderValuesFiltered = nil, nil
+	m.builderValuesLabel = ""
+	m.builderInitialValue = ""
+	m.builderValuesFailed = false
+	m.builderSelectedValues = nil
+	m.builderSelectionTouched = false
+	if metricValues, ok := m.cacheValues[m.builderCurrentMetric()]; ok {
+		if values, ok := metricValues[label]; ok {
+			m.builderValues = append([]string{"(any)"}, values...)
+			m.builderValuesFiltered = m.builderValues
+			m.builderValuesLabel = label
+			m.builderSelectedValues = builderSelectedValues(m.builderDraft, label, values)
+			m.builderValuesIdx = 0
+			if len(values) > 0 {
+				m.builderValuesIdx = 1
+			}
+			if index := slices.Index(m.builderValuesFiltered, selectedValue); index >= 0 {
+				m.builderValuesIdx = index
+			}
+			m.builderInitialValue = m.builderCurrentValue()
+		}
+	}
+}
+
 func (m *PromqlModel) openBuilderOverlay() tea.Cmd {
+	if m.cancelValues != nil {
+		m.cancelValues()
+		m.cancelValues = nil
+	}
+	m.builderValuesID++
+	existing := m.query.Value()
+	var selectedMetric string
+	if strings.TrimSpace(existing) != "" {
+		selector, err := findBuilderSelector(existing)
+		if err != nil {
+			m.status.Error = err.Error()
+			return nil
+		}
+		selectedMetric = selector.metric
+	} else {
+		existing = ""
+	}
 	m.overlay = overlayBuilder
 	m.builderCol = 0
+	m.builderDraft = existing
+	m.builderOriginal = existing
 	m.builderMetric, m.builderLabel, m.builderValue = "", "", ""
 	m.builderMetricsIdx = 0
 	m.builderLabelsIdx, m.builderValuesIdx = 0, 0
 	m.builderLabels, m.builderLabelsFiltered = nil, nil
 	m.builderValues, m.builderValuesFiltered = nil, nil
+	m.builderSelectedValues = nil
+	m.builderSelectionTouched = false
 	m.builderLabelsLoading = false
 	m.builderValuesLoading = false
 	m.builderFilter.SetValue("")
 	m.builderFilter.Focus()
+	if selectedMetric != "" {
+		m.builderMetrics = []string{selectedMetric}
+		m.builderMetricsFiltered = m.builderMetrics
+		m.builderMetricsLoading = false
+		return m.selectBuilderMetric(selectedMetric)
+	}
 
 	if m.dataset == "" {
 		m.builderMetrics, m.builderMetricsFiltered = nil, nil
@@ -1188,6 +1430,31 @@ func (m *PromqlModel) openBuilderOverlay() tea.Cmd {
 	m.builderMetrics, m.builderMetricsFiltered = nil, nil
 	m.builderMetricsLoading = true
 	return fetchCacheMetrics(m.profile, m.dataset)
+}
+
+func (m *PromqlModel) selectBuilderMetric(metric string) tea.Cmd {
+	m.builderMetric = metric
+	m.builderLabels, m.builderLabelsFiltered = nil, nil
+	m.builderValues, m.builderValuesFiltered = nil, nil
+	m.builderLabelsIdx, m.builderValuesIdx = 0, 0
+	m.builderCol = 1
+	m.builderFilter.SetValue("")
+	if m.cancelLabels != nil {
+		m.cancelLabels()
+	}
+	if labels, ok := m.cacheLabels[metric]; ok {
+		full := append([]string{"(any)"}, labels...)
+		m.builderLabels = full
+		m.builderLabelsFiltered = full
+		m.builderLabelsIdx = 1
+		m.builderLabelsLoading = false
+		m.cancelLabels = nil
+		return nil
+	}
+	m.builderLabelsLoading = true
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancelLabels = cancel
+	return fetchBuilderLabelsCtx(ctx, m.profile, m.dataset, metric, m.timeRange.StartValueUtc(), m.timeRange.EndValueUtc())
 }
 
 func (m *PromqlModel) renderSelectedMetricDetail(width, maxHeight int) string {
@@ -1527,25 +1794,29 @@ func (m PromqlModel) View() string {
 		mainView = body
 	case overlayInputs:
 		timeView := m.timeRangeEdit.View()
-		mainView = lipgloss.Place(m.width, m.height-bottomHeight,
+		mainView = lipgloss.Place(
+			m.width, m.height-bottomHeight,
 			lipgloss.Center, lipgloss.Center, timeView,
 			lipgloss.WithWhitespaceChars(" "),
 		)
 	case overlayDataset:
 		spotlight := m.renderSpotlight()
-		mainView = lipgloss.Place(m.width, m.height-bottomHeight,
+		mainView = lipgloss.Place(
+			m.width, m.height-bottomHeight,
 			lipgloss.Center, lipgloss.Center, spotlight,
 			lipgloss.WithWhitespaceChars(" "),
 		)
 	case overlayBuilder:
 		builder := m.renderBuilder()
-		mainView = lipgloss.Place(m.width, m.height-bottomHeight,
+		mainView = lipgloss.Place(
+			m.width, m.height-bottomHeight,
 			lipgloss.Center, lipgloss.Center, builder,
 			lipgloss.WithWhitespaceChars(" "),
 		)
 	}
 
-	render := lipgloss.JoinVertical(lipgloss.Left,
+	render := lipgloss.JoinVertical(
+		lipgloss.Left,
 		mainView,
 		bottomView,
 	)
@@ -1762,19 +2033,22 @@ func buildPromqlBottomBar(m PromqlModel, width int) string {
 	divider := sepStyle.Render(strings.Repeat("─", width))
 
 	// ── Line 3: Parseable <url> left · status+MODE right ─────────
-	connLeft := lipgloss.JoinHorizontal(lipgloss.Bottom,
+	connLeft := lipgloss.JoinHorizontal(
+		lipgloss.Bottom,
 		lipgloss.NewStyle().Foreground(p.Accent).Bold(true).Render("Parseable"),
 		"  ",
 		labelStyle.Render(m.profile.URL),
 	)
 	var rightParts []string
 	if m.status.Error != "" {
-		rightParts = append(rightParts,
+		rightParts = append(
+			rightParts,
 			lipgloss.NewStyle().Foreground(p.Err).Bold(true).Render(m.status.Error),
 			sepStyle.Render(" │ "),
 		)
 	}
-	rightParts = append(rightParts,
+	rightParts = append(
+		rightParts,
 		labelStyle.Render("QUERY"),
 		" ",
 		lipgloss.NewStyle().Foreground(p.Accent).Bold(true).Render(strings.ToUpper(m.status.title)),
@@ -1809,7 +2083,10 @@ func promqlKeysForFocus(m PromqlModel) []ui.KeyHint {
 	case overlayBuilder:
 		return []ui.KeyHint{
 			{Key: "<↑/↓>", Label: "Navigate"},
-			{Key: "<enter>", Label: "Next col"},
+			{Key: "<space>/<ctrl+t>", Label: "Toggle values"},
+			{Key: "<enter>", Label: "Apply values"},
+			{Key: "<ctrl-x>", Label: "Remove label"},
+			{Key: "<ctrl-n>", Label: "New query"},
 			{Key: "<tab>", Label: "Cycle col"},
 			{Key: "<ctrl-r>", Label: "Run"},
 			{Key: "<esc>", Label: "Cancel"},
@@ -1859,7 +2136,8 @@ func promqlKeysForFocus(m PromqlModel) []ui.KeyHint {
 			if !m.isInstantMode() {
 				hints = append(hints, ui.KeyHint{Key: "<t>", Label: "Toggle chart/table"})
 			}
-			hints = append(hints,
+			hints = append(
+				hints,
 				ui.KeyHint{Key: "<tab>", Label: "Next pane"},
 				ui.KeyHint{Key: "<shift+tab>", Label: "Prev pane"},
 				ui.KeyHint{Key: "<ctrl-r>", Label: "Run"},
@@ -1876,7 +2154,8 @@ func promqlKeysForFocus(m PromqlModel) []ui.KeyHint {
 		if !m.isInstantMode() {
 			hints = append(hints, ui.KeyHint{Key: "<t>", Label: "Toggle chart/table"})
 		}
-		hints = append(hints,
+		hints = append(
+			hints,
 			ui.KeyHint{Key: "<ctrl-r>", Label: "Run"},
 			ui.KeyHint{Key: "<ctrl-c>", Label: "Quit"},
 		)
@@ -1965,7 +2244,8 @@ func (m PromqlModel) renderSpotlight() string {
 		}
 	}
 
-	body := lipgloss.JoinVertical(lipgloss.Left,
+	body := lipgloss.JoinVertical(
+		lipgloss.Left,
 		header,
 		rule,
 		"",
@@ -2368,8 +2648,8 @@ func filterBuilderList(all []string, query string) []string {
 	}
 	q := strings.ToLower(query)
 	var out []string
-	for _, item := range all {
-		if item == "(any)" {
+	for index, item := range all {
+		if index == 0 && item == "(any)" {
 			continue
 		}
 		if strings.Contains(strings.ToLower(item), q) {
@@ -2446,16 +2726,15 @@ func buildPromqlExpr(metric, label, value string) string {
 	if metric == "" {
 		return ""
 	}
+	expr := builderMetricExpr(metric)
 	if label == "" || label == "(any)" {
-		return metric
+		return expr
 	}
-	if value == "" || value == "(any)" {
-		return fmt.Sprintf(`%s{%s!=""}`, metric, label)
-	}
-	return fmt.Sprintf(`%s{%s="%s"}`, metric, label, escapePromQLValue(value))
+	expr, _ = addBuilderMatcher(expr, metric, label, value)
+	return expr
 }
 
-func renderBuilderCol(title string, items []string, selectedIdx int, loading, focused bool, colW int) string {
+func renderBuilderCol(title string, items []string, selectedIdx int, loading, focused bool, colW int, checked map[string]bool) string {
 	p := ui.Active
 	innerW := colW - 2
 
@@ -2495,9 +2774,18 @@ func renderBuilderCol(title string, items []string, selectedIdx int, loading, fo
 		for i := start; i < end; i++ {
 			item := items[i]
 			maxLen := innerW - 4
+			prefix := ""
+			if checked != nil && i != 0 {
+				prefix = "[ ] "
+				if checked[item] {
+					prefix = "[x] "
+				}
+				maxLen -= len(prefix)
+			}
 			if maxLen > 3 && len(item) > maxLen {
 				item = item[:maxLen-3] + "..."
 			}
+			item = prefix + item
 			if i == selectedIdx {
 				name := lipgloss.NewStyle().
 					Foreground(p.Active).
@@ -2511,7 +2799,8 @@ func renderBuilderCol(title string, items []string, selectedIdx int, loading, fo
 		}
 	}
 
-	content := lipgloss.JoinVertical(lipgloss.Left,
+	content := lipgloss.JoinVertical(
+		lipgloss.Left,
 		titleRow,
 		strings.Join(rows, "\n"),
 	)
@@ -2534,18 +2823,18 @@ func (m PromqlModel) renderBuilder() string {
 		metricsItems = []string{"── select a dataset first ──"}
 	}
 	col0 := renderBuilderCol("metrics", metricsItems, m.builderMetricsIdx,
-		m.builderMetricsLoading, m.builderCol == 0, colW)
+		m.builderMetricsLoading, m.builderCol == 0, colW, nil)
 	col1 := renderBuilderCol("labels", m.builderLabelsFiltered, m.builderLabelsIdx,
-		m.builderLabelsLoading, m.builderCol == 1, colW)
+		m.builderLabelsLoading, m.builderCol == 1, colW, nil)
 	col2 := renderBuilderCol("values", m.builderValuesFiltered, m.builderValuesIdx,
-		m.builderValuesLoading, m.builderCol == 2, colW)
+		m.builderValuesLoading, m.builderCol == 2, colW, m.builderSelectedValues)
 
 	columns := lipgloss.JoinHorizontal(lipgloss.Top, col0, col1, col2)
 	colsW := lipgloss.Width(columns)
 
-	expr := buildPromqlExpr(m.builderCurrentMetric(), m.builderCurrentLabel(), m.builderCurrentValue())
+	expr := m.builderDraft
 	exprLine := lipgloss.NewStyle().Foreground(p.Faint).Render("built  ") +
-		lipgloss.NewStyle().Foreground(p.Accent).Bold(true).Render(expr)
+		lipgloss.NewStyle().Foreground(p.Accent).Bold(true).Render(wrapBuilderPreview(expr, max(18, colsW-10)))
 
 	searchBar := lipgloss.NewStyle().
 		Border(lipgloss.NormalBorder()).
@@ -2561,7 +2850,8 @@ func (m PromqlModel) renderBuilder() string {
 		Align(lipgloss.Center).
 		Render("PROMQL QUERY BUILDER")
 
-	body := lipgloss.JoinVertical(lipgloss.Left,
+	body := lipgloss.JoinVertical(
+		lipgloss.Left,
 		title,
 		"",
 		columns,
@@ -2641,7 +2931,7 @@ func fetchBuilderLabelsCtx(ctx context.Context, profile config.Profile, dataset,
 			rawURL += "&end=" + url.QueryEscape(endTime)
 		}
 		if metric != "" {
-			rawURL += "&match[]=" + url.QueryEscape(metric)
+			rawURL += "&match[]=" + url.QueryEscape(builderMetricExpr(metric))
 		}
 		body, err := builderHTTPGetCtx(ctx, profile, rawURL)
 		if err != nil {
@@ -2667,14 +2957,14 @@ func fetchBuilderLabelsCtx(ctx context.Context, profile config.Profile, dataset,
 	}
 }
 
-func fetchBuilderValuesCtx(ctx context.Context, profile config.Profile, dataset, metric, label, startTime, endTime string) tea.Cmd {
+func fetchBuilderValuesCtx(ctx context.Context, profile config.Profile, dataset, metric, label, startTime, endTime string, id uint64) tea.Cmd {
 	if label == "" || label == "(any)" {
-		return func() tea.Msg { return builderValuesMsg{} } // sentinel: clear values to [(any)]
+		return func() tea.Msg { return builderValuesMsg{id: id} } // sentinel: clear values to [(any)]
 	}
 	return func() tea.Msg {
 		base, err := url.JoinPath(profile.URL, "prometheus/api/v1/label/"+url.PathEscape(label)+"/values")
 		if err != nil {
-			return builderValuesMsg{metric: metric, label: label, errMsg: err.Error()}
+			return builderValuesMsg{id: id, metric: metric, label: label, errMsg: err.Error()}
 		}
 		rawURL := base + "?stream=" + url.QueryEscape(dataset)
 		if startTime != "" {
@@ -2684,23 +2974,23 @@ func fetchBuilderValuesCtx(ctx context.Context, profile config.Profile, dataset,
 			rawURL += "&end=" + url.QueryEscape(endTime)
 		}
 		if metric != "" {
-			rawURL += "&match[]=" + url.QueryEscape(metric)
+			rawURL += "&match[]=" + url.QueryEscape(builderMetricExpr(metric))
 		}
 		body, err := builderHTTPGetCtx(ctx, profile, rawURL)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			return builderValuesMsg{metric: metric, label: label, errMsg: err.Error()}
+			return builderValuesMsg{id: id, metric: metric, label: label, errMsg: err.Error()}
 		}
 		var resp promqlLabelListResp
 		if err := json.Unmarshal(body, &resp); err != nil {
-			return builderValuesMsg{metric: metric, label: label, errMsg: err.Error()}
+			return builderValuesMsg{id: id, metric: metric, label: label, errMsg: err.Error()}
 		}
 		if resp.Status == "error" {
-			return builderValuesMsg{metric: metric, label: label, errMsg: resp.Error}
+			return builderValuesMsg{id: id, metric: metric, label: label, errMsg: resp.Error}
 		}
-		return builderValuesMsg{metric: metric, label: label, items: resp.Data}
+		return builderValuesMsg{id: id, metric: metric, label: label, items: resp.Data}
 	}
 }
 
@@ -3550,7 +3840,8 @@ func renderChartLegend(series []promqlChartPointSeries, width int, maxLines int)
 		if label == "" {
 			label = s.label
 		}
-		item := fmt.Sprintf("%s %s",
+		item := fmt.Sprintf(
+			"%s %s",
 			chartSeriesStyle(s).Render("●"),
 			labelStyle.Render(ui.Truncate(label, labelWidth)),
 		)

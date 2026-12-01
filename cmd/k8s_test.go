@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +19,9 @@ import (
 )
 
 func TestK8sSetupMapsMetrics(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	configDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", configDir)
+	t.Setenv("APPDATA", configDir)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/prism/v1/home":
@@ -86,7 +87,9 @@ func TestK8sSetupMapsMetrics(t *testing.T) {
 }
 
 func TestK8sSetupPreservesRefreshedCloudTokens(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	configDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", configDir)
+	t.Setenv("APPDATA", configDir)
 	oldAuthToken := config.CloudOrchestratorAuthToken
 	config.CloudOrchestratorAuthToken = "orchestrator-auth-token"
 	t.Cleanup(func() { config.CloudOrchestratorAuthToken = oldAuthToken })
@@ -168,11 +171,14 @@ func TestK8sPodMetricsQueryAndViewWithoutLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if receivedStream != "metrics" || !strings.HasPrefix(receivedQuery, "avg(") || !strings.Contains(receivedQuery, `k8s.pod.name="payment-123"`) || !strings.Contains(receivedQuery, `k8s.namespace.name="shop"`) || !strings.Contains(receivedQuery, `k8s.cluster.name="cluster-a"`) {
+	if receivedStream != "metrics" || !strings.HasPrefix(receivedQuery, "avg(") || !strings.Contains(receivedQuery, `"k8s.pod.name"="payment-123"`) || !strings.Contains(receivedQuery, `"k8s.namespace.name"="shop"`) || !strings.Contains(receivedQuery, `"k8s.cluster.name"="cluster-a"`) {
 		t.Fatalf("unexpected metrics request: stream=%q query=%q", receivedStream, receivedQuery)
 	}
 	if metric.latest != 209715200 || len(metric.values) != 2 {
 		t.Fatalf("unexpected metric: %+v", metric)
+	}
+	if metric.query != receivedQuery {
+		t.Fatalf("stored query = %q, want executed query %q", metric.query, receivedQuery)
 	}
 	model := newK8sPodModel(request)
 	model.loading, model.memory = false, metric
@@ -186,6 +192,82 @@ func TestK8sPodMetricsQueryAndViewWithoutLogs(t *testing.T) {
 	model.scroll = 100
 	if strings.Contains(model.View(), "Selected event:") || strings.Contains(model.View(), "Requests/s") {
 		t.Errorf("empty sections should be hidden: %q", model.View())
+	}
+	opened, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	model = opened.(k8sPodModel)
+	model.height = 80
+	if !model.showQueries || !strings.Contains(model.View(), "PROMQL") || len(k8sPodQueries(model)) != 1 || k8sPodQueries(model)[0].query != receivedQuery {
+		t.Fatal("dashboard should show the executed memory query below its chart")
+	}
+	if _, copyCmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}}); copyCmd == nil {
+		t.Fatal("y should copy the selected complete query")
+	}
+	for _, line := range strings.Split(model.View(), "\n") {
+		if lipgloss.Width(line) > model.width {
+			t.Fatalf("dashboard line exceeds terminal width: %q", line)
+		}
+	}
+	model.width = 180
+	for _, line := range strings.Split(model.View(), "\n") {
+		if lipgloss.Width(line) > model.width {
+			t.Fatalf("wide dashboard line exceeds terminal width: %q", line)
+		}
+	}
+	closed, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	if cmd != nil || closed.(k8sPodModel).showQueries || strings.Contains(closed.(k8sPodModel).View(), "PROMQL") {
+		t.Fatal("v should hide the inline PromQL panels")
+	}
+}
+
+func TestK8sPromQLPanelsKeepCompleteQueries(t *testing.T) {
+	query := `sum by (k8s.pod.name) (k8s.pod.cpu.usage{k8s.namespace.name="podinfo",k8s.pod.name=~"podinfo-[^-]+-[a-z0-9]{5}"})`
+	wrapped := wrapK8sPromQL(query, 101)
+	if strings.Join(wrapped, "") != query {
+		t.Fatalf("wrapped query changed PromQL: %q", wrapped)
+	}
+	if !strings.Contains(strings.Join(wrapped, "\n"), `k8s.pod.name=~"podinfo-[^-]+-[a-z0-9]{5}"`) {
+		t.Fatalf("regex label was broken across lines: %q", wrapped)
+	}
+	items := []k8sPromQLItem{{label: "CPU usage", query: query}, {label: "CPU request", query: "sum(cpu_request)"}}
+	panel := appendK8sPromQLPanels("chart", 105, items, 0, "CPU usage")
+	if strings.Contains(panel, "CPU request") || !strings.Contains(panel, "PROMQL  /  CPU usage") {
+		t.Fatalf("chart showed another reading's query: %q", panel)
+	}
+	for _, line := range strings.Split(panel, "\n") {
+		if got := lipgloss.Width(line); got > 105 {
+			t.Fatalf("query panel exceeds width: %d columns: %q", got, line)
+		}
+	}
+	metric := k8sPodMetric{values: []float64{1}, times: []time.Time{time.Now()}, latest: 1, at: time.Now(), windowEnd: time.Now()}
+	chart := podChart("CPU", metric, "podinfo-0", "10m", time.Now(), 105, true, time.UTC)
+	attached := appendK8sPromQLPanels(chart, 105, items, 0, "CPU usage")
+	chartLines := strings.Split(chart, "\n")
+	panelLines := strings.Split(attached, "\n")
+	if got, want := lipgloss.Width(panelLines[len(chartLines)]), lipgloss.Width(chartLines[0]); got != want {
+		t.Fatalf("query box width = %d, chart width = %d", got, want)
+	}
+}
+
+func TestK8sPromQLTabSelectsQueryForCopy(t *testing.T) {
+	at := time.Now()
+	model := newK8sPodModel(k8sPodRequest{From: "10m"})
+	model.cpu = k8sPodMetric{at: at, query: "avg(cpu)"}
+	model.memory = k8sPodMetric{at: at, query: "avg(memory)"}
+	model.showQueries = true
+	changed, _ := model.Update(tea.KeyMsg{Type: tea.KeyTab})
+	model = changed.(k8sPodModel)
+	if selected := selectedK8sPromQL(k8sPodQueries(model), model.querySelection); selected.query != "avg(memory)" {
+		t.Fatalf("Tab selected the wrong query: %+v", selected)
+	}
+	if _, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}}); cmd == nil {
+		t.Fatal("y should copy the selected query")
+	}
+	if _, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}}); cmd == nil {
+		t.Fatal("Shift+P should open the selected query in the PromQL editor")
+	}
+	model.showQueries = false
+	if _, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}}); cmd != nil {
+		t.Fatal("Shift+P should require the PromQL panel to be open")
 	}
 }
 
@@ -252,7 +334,7 @@ func TestK8sPodFooterStaysAtBottom(t *testing.T) {
 	if !strings.Contains(lines[0], "PB  /  KUBERNETES  /  POD") ||
 		!strings.Contains(lines[1], "namespace shop") || !strings.Contains(lines[1], "profile local") ||
 		!strings.Contains(lines[2], "pod payment-123") || !strings.Contains(lines[2], "context dev") ||
-		!strings.Contains(lines[3], "Updated 06:04:12 UTC   ·   auto refresh 15s") {
+		!strings.Contains(lines[3], "Updated 06:04:12 AM UTC   ·   auto refresh 15s") {
 		t.Fatalf("pod header should match workload layout: %q", lines[:4])
 	}
 	if len(lines) != model.height || !strings.Contains(lines[len(lines)-1], "q back") {
@@ -265,6 +347,57 @@ func TestK8sPodFooterStaysAtBottom(t *testing.T) {
 	}
 }
 
+func TestK8sDashboardsToggleDisplayedTimezone(t *testing.T) {
+	end := time.Date(2026, time.November, 30, 6, 4, 0, 0, time.UTC)
+	updatedAt := end.Add(12 * time.Second)
+	metric := k8sPodMetric{
+		values:    []float64{1, 2},
+		times:     []time.Time{end.Add(-5 * time.Minute), end},
+		latest:    2,
+		at:        end,
+		windowEnd: end,
+	}
+	key := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'T'}}
+	pod := newK8sPodModel(k8sPodRequest{Namespace: "shop", Pod: "payment-0", From: "10m"})
+	pod.loading, pod.width, pod.height, pod.cpu, pod.updatedAt = false, 100, 50, metric, updatedAt
+	if view := pod.View(); !strings.Contains(view, "Updated 06:04:12 AM UTC") || !strings.Contains(view, "05:54 AM  →  06:04 AM  (10m) UTC") {
+		t.Fatalf("pod dashboard did not start in UTC: %q", view)
+	}
+	changed, cmd := pod.Update(key)
+	pod = changed.(k8sPodModel)
+	if cmd != nil || !pod.showIST || !strings.Contains(pod.View(), "Updated 11:34:12 AM IST") || !strings.Contains(pod.View(), "11:24 AM  →  11:34 AM  (10m) IST") {
+		t.Fatal("pod dashboard did not switch its header and chart to IST")
+	}
+	workload := newK8sDeploymentModel(k8sDeploymentRequest{Namespace: "shop", Deployment: "payment", From: "10m"})
+	workload.loading, workload.width, workload.height = false, 100, 50
+	workload.data = k8sDeploymentData{cpu: map[string]k8sPodMetric{"payment-0": metric}, updatedAt: updatedAt}
+	changed, cmd = workload.Update(key)
+	workload = changed.(k8sDeploymentModel)
+	if cmd != nil || !workload.showIST || !strings.Contains(workload.View(), "Updated 11:34:12 AM IST") || !strings.Contains(workload.View(), "11:24 AM  →  11:34 AM  (10m) IST") {
+		t.Fatal("workload dashboard did not switch its header and chart to IST")
+	}
+	changed, _ = workload.Update(key)
+	if changed.(k8sDeploymentModel).showIST {
+		t.Fatal("second Shift+T should restore UTC")
+	}
+}
+
+func TestK8sDashboardUsesTwelveHourTime(t *testing.T) {
+	end := time.Date(2026, time.November, 30, 18, 4, 0, 0, time.UTC)
+	metric := k8sPodMetric{at: end, windowEnd: end, times: []time.Time{end}, values: []float64{1}, latest: 1}
+	pod := newK8sPodModel(k8sPodRequest{Namespace: "shop", Pod: "payment-0", From: "10m"})
+	pod.loading, pod.width, pod.height, pod.cpu, pod.updatedAt = false, 100, 50, metric, end
+	if view := pod.View(); !strings.Contains(view, "Updated 06:04:00 PM UTC") || !strings.Contains(view, "05:54 PM  →  06:04 PM  (10m) UTC") {
+		t.Fatal("pod header and chart should use 12-hour time with PM")
+	}
+	workload := newK8sDeploymentModel(k8sDeploymentRequest{Namespace: "shop", Deployment: "payment", From: "10m"})
+	workload.loading, workload.width, workload.height = false, 100, 50
+	workload.data = k8sDeploymentData{cpu: map[string]k8sPodMetric{"payment-0": metric}, updatedAt: end}
+	if view := workload.View(); !strings.Contains(view, "Updated 06:04:00 PM UTC") || !strings.Contains(view, "05:54 PM  →  06:04 PM  (10m) UTC") {
+		t.Fatal("workload header and chart should use 12-hour time with PM")
+	}
+}
+
 func TestK8sMetricErrorTextRemovesTerminalSequences(t *testing.T) {
 	got := cleanK8sText("\x1b[2mhello\x1b[0m\n\x1b]11;?\x07world")
 	if got != "hello world" {
@@ -273,13 +406,14 @@ func TestK8sMetricErrorTextRemovesTerminalSequences(t *testing.T) {
 }
 
 func TestK8sPodOptionalMetricsOnlyRenderWhenAvailable(t *testing.T) {
+	now := time.Now().UTC().Truncate(30 * time.Second).Unix()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/prometheus/api/v1/series":
-			_, _ = w.Write([]byte(`{"status":"success","data":[{"__name__":"http.server.request.duration.count","k8s.pod.name":"pod","http.response.status_code":"200"},{"__name__":"http.server.request.duration.bucket","k8s.pod.name":"pod"},{"__name__":"k8s.container.cpu_limit","k8s.pod.name":"pod"}]}`))
+			_, _ = w.Write([]byte(`{"status":"success","data":[{"__name__":"http.server.request.duration.count","k8s.pod.name":"pod","http.response.status_code":"200"},{"__name__":"http.server.request.duration.count","k8s.pod.name":"pod"},{"__name__":"http.server.request.duration.bucket","k8s.pod.name":"pod"},{"__name__":"k8s.container.cpu_limit","k8s.pod.name":"pod"}]}`))
 		case "/prometheus/api/v1/query_range":
 			expr := r.URL.Query().Get("query")
-			if !strings.Contains(expr, `k8s.pod.name="pod"`) || r.URL.Query().Get("stream") != "metrics" {
+			if !strings.Contains(expr, `"k8s.pod.name"="pod"`) || r.URL.Query().Get("stream") != "metrics" {
 				t.Errorf("unexpected optional query: %s", r.URL.String())
 			}
 			if strings.Contains(expr, `=~"5.."`) {
@@ -288,9 +422,9 @@ func TestK8sPodOptionalMetricsOnlyRenderWhenAvailable(t *testing.T) {
 			}
 			value := "1.2"
 			if strings.Contains(expr, "histogram_quantile") {
-				value = "0.12"
+				value = "120"
 			}
-			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[1795080000,"` + value + `"],[1795080060,"` + value + `"]]}]}}`))
+			_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[%d,"%s"],[%d,"%s"]]}]}}`, now-60, value, now, value)
 		default:
 			http.NotFound(w, r)
 		}
@@ -301,7 +435,7 @@ func TestK8sPodOptionalMetricsOnlyRenderWhenAvailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if extra.requests.latest != 1.2 || extra.errors.latest != 0 || extra.errors.at.IsZero() || extra.latency.latest != 120 || extra.latencyTitle != "Latency p95" || extra.cpuLimit.at.IsZero() {
+	if extra.requests.latest != 1.2 || !extra.errors.at.IsZero() || !strings.Contains(extra.errors.query, `=~"5.."`) || extra.latency.latest != 120 || extra.latencyTitle != "Latency p95" || extra.cpuLimit.at.IsZero() {
 		t.Fatalf("unexpected optional metrics: %+v", extra)
 	}
 	model := newK8sPodModel(request)
@@ -311,6 +445,53 @@ func TestK8sPodOptionalMetricsOnlyRenderWhenAvailable(t *testing.T) {
 		if !strings.Contains(view, fragment) {
 			t.Errorf("dashboard missing %q", fragment)
 		}
+	}
+}
+
+func TestK8sPodRefreshKeepsPendingOptionalMetrics(t *testing.T) {
+	m := newK8sPodModel(k8sPodRequest{Namespace: "shop", Pod: "payment-0", From: "10m"})
+	initialExtraID := m.extraLoadID
+	initialContext := m.request.ctx
+	loaded, _ := m.Update(k8sPodLoadedMsg{loadID: m.loadID})
+	m = loaded.(k8sPodModel)
+	refreshed, _ := m.Update(k8sRefreshMsg{})
+	m = refreshed.(k8sPodModel)
+	if !m.extrasPending || m.extraLoadID != initialExtraID || initialContext.Err() != nil {
+		t.Fatal("resource refresh canceled pending optional metrics")
+	}
+	metric := k8sPodMetric{latest: 2, at: time.Now()}
+	updated, _ := m.Update(k8sPodExtrasMsg{loadID: initialExtraID, extra: k8sPodExtraMetrics{requests: metric}})
+	m = updated.(k8sPodModel)
+	if m.extrasPending || m.extra.requests.latest != 2 {
+		t.Fatal("slow optional metrics were discarded after resource refresh")
+	}
+	m.loading = false
+	m.extra.cpuLimit = k8sPodMetric{latest: 1, at: time.Now()}
+	refreshed, _ = m.Update(k8sRefreshMsg{})
+	m = refreshed.(k8sPodModel)
+	if m.extra.cpuLimit.latest != 1 {
+		t.Fatal("refresh hid configured resource limits while replacement was pending")
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
+	m = updated.(k8sPodModel)
+	updated, _ = m.Update(k8sPodExtrasMsg{loadID: initialExtraID, extra: k8sPodExtraMetrics{requests: k8sPodMetric{latest: 99}}})
+	m = updated.(k8sPodModel)
+	if m.extra.requests.latest == 99 {
+		t.Fatal("old range replaced newer optional metrics")
+	}
+}
+
+func TestK8sPodDashboardFitsSmallTerminal(t *testing.T) {
+	m := newK8sPodModel(k8sPodRequest{Namespace: "shop", Pod: "api-0", From: "10m"})
+	m.loading = false
+	m.cpu = k8sPodMetric{latest: 1, at: time.Now()}
+	m.width, m.height = 20, 6
+	if view := m.View(); lipgloss.Width(view) > 20 {
+		t.Fatalf("dashboard uses %d columns in 20-column terminal", lipgloss.Width(view))
+	}
+	m.width, m.height = 50, 6
+	if view := m.View(); !strings.Contains(view, "╭") {
+		t.Fatal("short terminal has no scrollable dashboard body")
 	}
 }
 
@@ -375,29 +556,16 @@ func TestK8sPodFailedErrorQueryDoesNotShowZero(t *testing.T) {
 	}
 }
 
-func TestZeroK8sMetricKeepsChartSamples(t *testing.T) {
+func TestK8sPodMissing5xxShowsNoData(t *testing.T) {
 	end := time.Now().UTC().Truncate(time.Minute)
-	source := k8sPodMetric{
-		values: []float64{3, 2, 1},
-		times:  []time.Time{end.Add(-2 * time.Minute), end.Add(-time.Minute), end},
-		latest: 1, at: end, windowEnd: end,
-	}
-	zero := zeroK8sMetric(source)
-	if zero.latest != 0 || !zero.at.Equal(end) || !zero.windowEnd.Equal(end) || len(zero.times) != len(source.times) {
-		t.Fatalf("zero metric lost its sample window: %+v", zero)
-	}
-	for i, value := range zero.values {
-		if value != 0 || !zero.times[i].Equal(source.times[i]) {
-			t.Fatalf("zero sample %d = %v at %s", i, value, zero.times[i])
-		}
-	}
-	segments := k8sChartSegments(zero, end.Add(-5*time.Minute), end, 1)
-	if len(segments) != 1 || len(segments[0]) != 3 {
-		t.Fatalf("zero line has no chart points: %+v", segments)
-	}
-	card := k8sSignalCard("5xx errors/s", zero, 80, "5m", end, "err/s")
-	if !regexp.MustCompile("[\u2801-\u28ff]").MatchString(card) {
-		t.Fatal("zero error samples did not render a chart line")
+	model := newK8sPodModel(k8sPodRequest{Namespace: "shop", Pod: "api-0", From: "10m"})
+	model.loading, model.showQueries = false, true
+	model.width, model.height, model.updatedAt = 100, 50, end
+	model.extra.requests = k8sPodMetric{times: []time.Time{end}, values: []float64{1}, latest: 1, at: end, windowEnd: end}
+	model.extra.errors.query = `sum(rate({"http_requests_total",status=~"5.."}[5m]))`
+	view := model.View()
+	if !strings.Contains(view, "No data") || !strings.Contains(view, "PROMQL  /  5xx errors/s") || strings.Contains(view, "5XX ERRORS/S · 0.00") {
+		t.Fatalf("missing 5xx samples should show an empty chart and simple query: %s", view)
 	}
 }
 

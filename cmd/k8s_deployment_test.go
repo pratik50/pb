@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -28,8 +29,99 @@ func TestK8sWorkloadPodPatternExcludesOtherWorkloads(t *testing.T) {
 			t.Errorf("%s pattern %q matched wrong pods", test.kind, pattern)
 		}
 		selector := k8sDeploymentSelector(request, "k8s.pod.cpu.usage")
-		if !strings.Contains(selector, `k8s.pod.name=~"`+pattern+`"`) {
+		if !strings.Contains(selector, `"k8s.pod.name"=~"`+pattern+`"`) {
 			t.Errorf("selector does not use %s pattern: %q", test.kind, selector)
+		}
+	}
+}
+
+func TestPartialWorkloadLimitDoesNotShowMisleadingPercentage(t *testing.T) {
+	usage := k8sPodMetric{latest: 2, at: time.Now()}
+	limit := k8sPodMetric{latest: 3, at: time.Now(), coverage: 2, total: 3, coverageKnown: true}
+	view := deploymentSummary("CPU", usage, k8sPodMetric{}, limit, true, 100)
+	if !strings.Contains(view, "2/3 pods") || strings.Contains(view, "of limit used") {
+		t.Fatalf("partial limit coverage was not identified: %s", view)
+	}
+}
+
+func TestK8sResourceSummaryUsesOnlyPodsWithCurrentUsage(t *testing.T) {
+	now := time.Unix(120, 0)
+	old := time.Unix(60, 0)
+	usage := map[string]k8sPodMetric{
+		"active": {at: now},
+		"old":    {at: old},
+	}
+	limits := map[string]k8sPodMetric{
+		"active":    {at: now},
+		"old":       {at: old},
+		"unrelated": {at: now},
+	}
+	pods := k8sMatchingResourcePods(usage, limits, now)
+	if len(pods) != 1 || pods[0] != "active" {
+		t.Fatalf("current resource pods = %v", pods)
+	}
+	covered, total := k8sResourceCoverage(limits, usage, map[string]bool{"active": true})
+	if covered != 1 || total != 1 {
+		t.Fatalf("current resource coverage = %d/%d, want 1/1", covered, total)
+	}
+}
+
+func TestK8sWorkloadSummaryShowsTotalsInMinMode(t *testing.T) {
+	at := time.Now().Truncate(time.Minute)
+	metric := func(value float64) k8sPodMetric {
+		return k8sPodMetric{latest: value, at: at, times: []time.Time{at}, values: []float64{value}}
+	}
+	model := newK8sDeploymentModel(k8sDeploymentRequest{Namespace: "shop", Deployment: "api", From: "10m"})
+	model.loading, model.width, model.height, model.aggregate, model.perPod = false, 180, 70, "min", false
+	model.data.cpu = map[string]k8sPodMetric{"api-a": metric(1), "api-b": metric(2)}
+	model.data.cpuRequest = map[string]k8sPodMetric{"api-a": metric(1), "api-b": metric(2)}
+	model.data.cpuLimit = map[string]k8sPodMetric{"api-a": metric(2), "api-b": metric(4)}
+	view := model.View()
+	for _, want := range []string{"Request: 3 CPU", "Limit:   6 CPU", "50.0%", "of limit used"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("min mode did not show workload total %q: %s", want, view)
+		}
+	}
+	if strings.Contains(view, "separate pod") || strings.Contains(view, "coverage unknown") {
+		t.Fatalf("min mode showed an unnecessary caveat: %s", view)
+	}
+}
+
+func TestK8sAggregateControlOnlyHighlightsWhenPerPodIsOff(t *testing.T) {
+	model := newK8sDeploymentModel(k8sDeploymentRequest{From: "10m"})
+	model.aggregate = "max"
+	controls := deploymentControls(model, 120)
+	if !strings.Contains(controls, "[per pod]") || strings.Contains(controls, "[max]") {
+		t.Fatalf("per-pod controls highlight an unused aggregate: %s", controls)
+	}
+	model.perPod = false
+	controls = deploymentControls(model, 120)
+	if !strings.Contains(controls, "[max]") || strings.Contains(controls, "[per pod]") {
+		t.Fatalf("aggregate selection was not restored: %s", controls)
+	}
+}
+
+func TestPodLimitTimestampMismatchHasAccurateLabel(t *testing.T) {
+	usage := k8sPodMetric{latest: 2, at: time.Unix(120, 0)}
+	limit := k8sPodMetric{latest: 4, at: time.Unix(60, 0), suppressPercent: true, timestampMismatch: true}
+	view := deploymentSummary("CPU", usage, k8sPodMetric{}, limit, true, 100)
+	if !strings.Contains(view, "sample time differs") || strings.Contains(view, "separate pod") || strings.Contains(view, "of limit used") {
+		t.Fatalf("incorrect timestamp mismatch label: %s", view)
+	}
+}
+
+func TestK8sSummaryKeepsLimitNotesInsideCard(t *testing.T) {
+	usage := k8sPodMetric{latest: 156 * (1 << 20), at: time.Unix(120, 0)}
+	limit := k8sPodMetric{latest: 1024 * (1 << 20), at: usage.at, suppressPercent: true, timestampMismatch: true, coverageKnown: true, coverage: 2, total: 3}
+	for _, width := range []int{40, 56, 70, 88, 100} {
+		view := deploymentSummary("Memory", usage, k8sPodMetric{latest: 512 * (1 << 20)}, limit, false, width)
+		if !strings.Contains(view, "(sample time differs)") || !strings.Contains(view, "(2/3 pods)") {
+			t.Fatalf("missing limit context at width %d: %s", width, view)
+		}
+		for _, line := range strings.Split(view, "\n") {
+			if got := lipgloss.Width(line); got > width {
+				t.Fatalf("summary line exceeds card width %d (%d): %q", width, got, line)
+			}
 		}
 	}
 }
@@ -53,6 +145,112 @@ func TestK8sDeploymentDashboardIgnoresOlderLoad(t *testing.T) {
 	}
 }
 
+func TestK8sDeploymentPromQLTracksChartMode(t *testing.T) {
+	usageQuery := `avg by ("k8s.pod.name") ({"k8s.pod.cpu.usage"})`
+	limitQuery := `sum by ("k8s.pod.name") ({"k8s.container.cpu_limit"})`
+	sample := func(query string) k8sPodMetric {
+		return k8sPodMetric{at: time.Unix(1, 0), query: query}
+	}
+	model := newK8sDeploymentModel(k8sDeploymentRequest{})
+	model.data.cpu = map[string]k8sPodMetric{"web-0": sample(usageQuery)}
+	model.data.cpuLimit = map[string]k8sPodMetric{"web-0": sample(limitQuery)}
+	queryFor := func(label string) string {
+		for _, item := range k8sDeploymentQueries(model) {
+			if item.label == label {
+				return item.query
+			}
+		}
+		return ""
+	}
+	for _, step := range []struct {
+		key, usage string
+	}{
+		{"", usageQuery},
+		{"a", usageQuery},
+		{"p", "avg(" + usageQuery + ")"},
+		{"x", "max(" + usageQuery + ")"},
+		{"p", usageQuery},
+	} {
+		if step.key != "" {
+			updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(step.key)})
+			if cmd != nil {
+				t.Fatal("chart mode change should use existing samples")
+			}
+			model = updated.(k8sDeploymentModel)
+		}
+		if got := queryFor("CPU usage"); got != step.usage {
+			t.Fatalf("after %q, CPU chart query = %q, want %q", step.key, got, step.usage)
+		}
+		if got := queryFor("CPU limit"); got != "" {
+			t.Fatalf("after %q, unexpected CPU limit query = %q", step.key, got)
+		}
+	}
+}
+
+func TestK8sWorkloadHTTPQueryCombinesSelectedPods(t *testing.T) {
+	request := k8sDeploymentRequest{Namespace: "shop", Deployment: "web"}
+	selector := k8sDeploymentSelector(request, "http_requests_total")
+	query := `sum by ("k8s.pod.name") (rate(` + selector + `[5m]))`
+	metrics := map[string]k8sPodMetric{
+		"web-abc-abc10": {at: time.Unix(1, 0), query: query},
+		"web-abc-abc11": {at: time.Unix(1, 0), query: query},
+	}
+	item := k8sWorkloadSelectedQuery(request, "Requests/s", metrics, "total")
+	if !strings.HasPrefix(item.query, "sum(") || strings.Count(item.query, `"k8s.pod.name"=`) != 2 || strings.Contains(item.query, `"k8s.pod.name"=~`) || !strings.Contains(item.query, " or ") {
+		t.Fatalf("query does not reproduce the selected workload total: %s", item.query)
+	}
+}
+
+func TestMixedDurationBucketsUseCommonMilliseconds(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Minute)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		expression := r.URL.Query().Get("query")
+		if !strings.Contains(expression, "duration.bucket") {
+			t.Errorf("unexpected bucket query: %s", expression)
+		}
+		bounds := []string{"0.1", "0.2", "+Inf"}
+		pod := "web-abc-abc10"
+		if strings.Contains(expression, `"http.server.duration.bucket"`) {
+			bounds = []string{"100", "200", "+Inf"}
+			pod = "web-abc-abc11"
+		}
+		_, _ = w.Write([]byte(fmt.Sprintf(`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"k8s.pod.name":"%s","le":"%s"},"values":[[%d,"5"]]},{"metric":{"k8s.pod.name":"%s","le":"%s"},"values":[[%d,"10"]]},{"metric":{"k8s.pod.name":"%s","le":"%s"},"values":[[%d,"10"]]}]}}`, pod, bounds[0], now.Unix(), pod, bounds[1], now.Unix(), pod, bounds[2], now.Unix())))
+	}))
+	defer server.Close()
+	request := k8sDeploymentRequest{Profile: config.Profile{URL: server.URL, Username: "admin", Password: "admin"}, Mapping: config.K8sContext{MetricsDataset: "metrics"}, Namespace: "shop", Deployment: "web", From: "10m", windowStart: now.Add(-10 * time.Minute), windowEnd: now}
+	duration := fetchK8sMixedDuration(request, []string{"http.server.request.duration.bucket", "http.server.duration.bucket"}, map[string]k8sPodMetric{"web-abc-abc10": {}, "web-abc-abc11": {}})
+	if got := duration["p95"].latest; got != 190 {
+		t.Fatalf("mixed bucket p95 = %v ms, want 190 ms", got)
+	}
+	if len(duration["p95"].sourceQueries) != 2 {
+		t.Fatalf("mixed duration source queries missing: %+v", duration["p95"].sourceQueries)
+	}
+}
+
+func TestMixedDurationInterpolatesDifferentBucketBoundaries(t *testing.T) {
+	modern := map[float64]float64{100: 5, 200: 10, math.Inf(1): 10}
+	legacy := map[float64]float64{150: 5, 250: 10, math.Inf(1): 10}
+	if got := k8sCumulativeAt(modern, 150); got != 7.5 {
+		t.Fatalf("modern cumulative count at 150 ms = %v, want 7.5", got)
+	}
+	if got := k8sCumulativeAt(legacy, 200); got != 7.5 {
+		t.Fatalf("legacy cumulative count at 200 ms = %v, want 7.5", got)
+	}
+}
+
+func TestK8sDeploymentOpensSelectedPromQL(t *testing.T) {
+	model := newK8sDeploymentModel(k8sDeploymentRequest{From: "10m", Mapping: config.K8sContext{Profile: "local", MetricsDataset: "metrics"}})
+	model.data.cpu = map[string]k8sPodMetric{"web-0": {at: time.Now(), query: `avg({"k8s.pod.cpu.usage"})`}}
+	model.showQueries = true
+	if _, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}}); cmd == nil {
+		t.Fatal("Shift+P should open the selected workload query")
+	}
+	model.showQueries = false
+	if _, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}}); cmd != nil {
+		t.Fatal("Shift+P should require the PromQL panel to be open")
+	}
+}
+
 func TestK8sDeploymentDashboardUsesSeparatePodSeries(t *testing.T) {
 	now := time.Now().Unix()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,8 +262,11 @@ func TestK8sDeploymentDashboardUsesSeparatePodSeries(t *testing.T) {
 			t.Errorf("1h deployment metric step = %q, want 30s", got)
 		}
 		expression := r.URL.Query().Get("query")
-		if !strings.Contains(expression, `sum by (k8s.pod.name)`) || !strings.Contains(expression, `k8s.pod.name=~"demo-[^-]+-[a-z0-9]{5}"`) || r.URL.Query().Get("stream") != "metrics" {
+		if !strings.Contains(expression, ` by ("k8s.pod.name")`) || !strings.Contains(expression, `"k8s.pod.name"=~"demo-[^-]+-[a-z0-9]{5}"`) || r.URL.Query().Get("stream") != "metrics" {
 			t.Errorf("unexpected deployment query: %s", r.URL.String())
+		}
+		if (strings.Contains(expression, "k8s.pod.cpu.usage") || strings.Contains(expression, "k8s.pod.memory.usage")) && !strings.HasPrefix(expression, `avg by ("k8s.pod.name")`) {
+			t.Errorf("duplicate pod usage series must be averaged: %s", expression)
 		}
 		if !strings.Contains(expression, "k8s.pod.cpu.usage") && !strings.Contains(expression, "k8s.pod.memory.usage") {
 			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`))
@@ -135,12 +336,12 @@ func TestK8sDeploymentDashboardUsesSeparatePodSeries(t *testing.T) {
 	if got := lipgloss.Width(lipgloss.JoinHorizontal(lipgloss.Top, cpuSummary, "  ", memorySummary)); got != model.width {
 		t.Fatalf("summary panels use %d columns, want terminal width %d", got, model.width)
 	}
-	cpuPanel := deploymentChart("CPU", data.cpu, pods, model.aggregate, model.perPod, model.request.From, data.updatedAt, cpuWidth, true)
-	memoryPanel := deploymentChart("Memory", data.memory, pods, model.aggregate, model.perPod, model.request.From, data.updatedAt, memoryWidth, false)
+	cpuPanel := deploymentChart("CPU", data.cpu, pods, model.aggregate, model.perPod, model.request.From, data.updatedAt, cpuWidth, true, time.UTC)
+	memoryPanel := deploymentChart("Memory", data.memory, pods, model.aggregate, model.perPod, model.request.From, data.updatedAt, memoryWidth, false, time.UTC)
 	if got := lipgloss.Width(lipgloss.JoinHorizontal(lipgloss.Top, cpuPanel, "  ", memoryPanel)); got != model.width {
 		t.Fatalf("chart panels use %d columns, want terminal width %d", got, model.width)
 	}
-	chart := deploymentChart("CPU", data.cpu, pods, model.aggregate, model.perPod, model.request.From, data.updatedAt, 90, true)
+	chart := deploymentChart("CPU", data.cpu, pods, model.aggregate, model.perPod, model.request.From, data.updatedAt, 90, true, time.UTC)
 	chartLines := strings.Split(chart, "\n")
 	if len(chartLines) < 2 || !strings.Contains(chartLines[1], "CPU USAGE  /  CPU  /  BY POD") || !strings.Contains(chartLines[1], "(1h) UTC") {
 		t.Fatalf("chart time range should appear beside the title in UTC: %q", chartLines)
@@ -182,8 +383,13 @@ func TestK8sDeploymentDashboardUsesSeparatePodSeries(t *testing.T) {
 		}
 	}
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
-	if changed := updated.(k8sDeploymentModel); changed.aggregate != "avg" || changed.perPod {
-		t.Fatal("average control should show the aggregate chart")
+	if changed := updated.(k8sDeploymentModel); changed.aggregate != "avg" || !changed.perPod {
+		t.Fatal("average control should preserve the per-pod chart")
+	}
+	updated, _ = updated.(k8sDeploymentModel).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	updated, _ = updated.(k8sDeploymentModel).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	if changed := updated.(k8sDeploymentModel); changed.aggregate != "min" || changed.perPod {
+		t.Fatal("minimum control should preserve the aggregate chart after per-pod is toggled off")
 	}
 	updated, cmd := model.Update(k8sRefreshMsg(time.Now()))
 	if !updated.(k8sDeploymentModel).loading || cmd == nil {
@@ -209,23 +415,17 @@ func TestK8sDeploymentRequestsUseAvailableHTTPMetrics(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/prometheus/api/v1/series":
-			if selector := r.URL.Query().Get("match[]"); !strings.Contains(selector, `k8s.pod.name=~"web-[^-]+-[a-z0-9]{5}"`) {
+			if selector := r.URL.Query().Get("match[]"); !strings.Contains(selector, `"k8s.pod.name"=~"web-[^-]+-[a-z0-9]{5}"`) {
 				t.Errorf("HTTP metric discovery should cover the workload, got %q", selector)
 			}
 			_, _ = w.Write([]byte(`{"status":"success","data":[{"__name__":"http.server.request.duration.count","k8s.pod.name":"web-7f8c9d6b5-abc10","http.response.status_code":"200"},{"__name__":"http.server.request.duration.count","k8s.pod.name":"web-7f8c9d6b5-abc11","http.response.status_code":"200"},{"__name__":"http.server.request.duration.bucket","k8s.pod.name":"web-7f8c9d6b5-abc11"}]}`))
 		case "/prometheus/api/v1/query_range":
 			expression := r.URL.Query().Get("query")
-			if !strings.Contains(expression, `k8s.pod.name=~"web-[^-]+-[a-z0-9]{5}"`) {
+			if !strings.Contains(expression, `"k8s.pod.name"=~"web-[^-]+-[a-z0-9]{5}"`) {
 				t.Errorf("HTTP metric query missing workload selector: %q", expression)
 			}
-			if strings.Contains(expression, "histogram_quantile") {
-				value := "0.2"
-				if strings.Contains(expression, "0.99") {
-					value = "0.3"
-				} else if strings.Contains(expression, "0.50") {
-					value = "0.1"
-				}
-				_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[%d,"%s"]]}]}}`, now, value)
+			if strings.Contains(expression, "http.server.request.duration.bucket") {
+				_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"k8s.pod.name":"web-7f8c9d6b5-abc11","le":"0.1"},"values":[[%d,"0"]]},{"metric":{"k8s.pod.name":"web-7f8c9d6b5-abc11","le":"0.2"},"values":[[%d,"20"]]},{"metric":{"k8s.pod.name":"web-7f8c9d6b5-abc11","le":"+Inf"},"values":[[%d,"20"]]}]}}`, now, now, now)
 				return
 			}
 			if strings.Contains(expression, `=~"5.."`) {
@@ -244,11 +444,36 @@ func TestK8sDeploymentRequestsUseAvailableHTTPMetrics(t *testing.T) {
 		Namespace: "shop", Deployment: "web", From: "1h",
 	}
 	requests, errors, duration := fetchK8sDeploymentHTTP(request)
-	if len(requests) != 2 || len(errors) != 2 || errors["web-7f8c9d6b5-abc11"].latest != 0 || duration["p95"].latest != 200 {
+	if len(requests) != 2 || len(errors) != 1 || errors["web-7f8c9d6b5-abc10"].latest != 1 || duration["p95"].latest != 195 {
 		t.Fatalf("unexpected HTTP metrics: requests=%v errors=%v duration=%v", requests, errors, duration)
 	}
+	if !strings.Contains(errors["web-7f8c9d6b5-abc10"].query, `=~"5.."`) || !strings.Contains(requests["web-7f8c9d6b5-abc11"].query, "rate(") {
+		t.Fatal("HTTP readings should retain their own executed PromQL")
+	}
 	model := newK8sDeploymentModel(request)
-	model.data = k8sDeploymentData{requests: requests, errors: errors, duration: duration, updatedAt: time.Unix(now, 0)}
+	model.data = k8sDeploymentData{
+		cpu:       map[string]k8sPodMetric{"web-7f8c9d6b5-abc10": {values: []float64{1}, times: []time.Time{time.Unix(now, 0)}, latest: 1, at: time.Unix(now, 0), windowEnd: time.Unix(now, 0), query: "sum by (k8s.pod.name) (k8s.pod.cpu.usage)"}},
+		requests:  requests,
+		errors:    errors,
+		duration:  duration,
+		updatedAt: time.Unix(now, 0),
+	}
+	opened, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	model = opened.(k8sDeploymentModel)
+	queries := k8sDeploymentQueries(model)
+	inline := strings.Join(deploymentRequestSection(model, []string{"web-7f8c9d6b5-abc10", "web-7f8c9d6b5-abc11"}, 180), "\n")
+	if len(queries) < 4 || !strings.Contains(inline, "PROMQL") {
+		t.Fatalf("workload dashboard missing inline HTTP queries: %+v", queries)
+	}
+	for _, line := range strings.Split(inline, "\n") {
+		if got := lipgloss.Width(line); got > 180 {
+			t.Fatalf("inline PromQL chart exceeds 180 columns (%d): %q", got, line)
+		}
+	}
+	closed, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	if cmd != nil || closed.(k8sDeploymentModel).showQueries {
+		t.Fatal("v should hide the inline workload PromQL panels")
+	}
 	section := deploymentRequestSection(model, []string{"web-7f8c9d6b5-abc10", "web-7f8c9d6b5-abc11"}, 180)
 	joined := strings.Join(section, "\n")
 	for _, want := range []string{"REQUESTS", "Requests", "5xx errors", "Duration p95", "p99", "p50"} {
@@ -263,6 +488,73 @@ func TestK8sDeploymentRequestsUseAvailableHTTPMetrics(t *testing.T) {
 	}
 }
 
+func TestK8sContainerLimitCoverageRequiresEveryContainer(t *testing.T) {
+	catalog := k8sMetricCatalog{
+		"k8s.container.cpu.usage": {
+			{"k8s.pod.name": "api-0", "k8s.container.name": "app"},
+			{"k8s.pod.name": "api-0", "k8s.container.name": "sidecar"},
+		},
+		"k8s.container.cpu_limit": {
+			{"k8s.pod.name": "api-0", "k8s.container.name": "app"},
+		},
+	}
+	complete := k8sContainerLimitCoverage(catalog, "k8s.container.cpu.usage", "k8s.container.cpu_limit")
+	if complete["api-0"] {
+		t.Fatal("one limited container hid an unlimited sidecar")
+	}
+	catalog["k8s.container.cpu_limit"] = append(catalog["k8s.container.cpu_limit"], map[string]string{"k8s.pod.name": "api-0", "k8s.container.name": "sidecar"})
+	complete = k8sContainerLimitCoverage(catalog, "k8s.container.cpu.usage", "k8s.container.cpu_limit")
+	if !complete["api-0"] {
+		t.Fatal("complete container limits were not recognized")
+	}
+}
+
+func TestK8sResourceCoverageNeedsCurrentLimitSample(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Minute)
+	usage := map[string]k8sPodMetric{"api-0": {at: now}}
+	limits := map[string]k8sPodMetric{"api-0": {at: now.Add(-time.Minute)}}
+	if covered, total := k8sResourceCoverage(limits, usage, map[string]bool{"api-0": true}); covered != 0 || total != 1 {
+		t.Fatalf("old limit counted as current: %d/%d", covered, total)
+	}
+	limits["api-0"] = k8sPodMetric{at: now}
+	if covered, total := k8sResourceCoverage(limits, usage, map[string]bool{"api-0": true}); covered != 1 || total != 1 {
+		t.Fatalf("current limit not counted: %d/%d", covered, total)
+	}
+}
+
+func TestK8sAggregateMarksMissingPods(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Minute)
+	series := map[string]k8sPodMetric{
+		"api-0": {times: []time.Time{now.Add(-time.Minute), now}, values: []float64{2, 3}},
+		"api-1": {times: []time.Time{now.Add(-time.Minute)}, values: []float64{5}},
+	}
+	metric := aggregateK8sMetric(series, []string{"api-0", "api-1"}, "total")
+	if metric.latest != 3 || metric.coverage != 1 || metric.total != 2 {
+		t.Fatalf("partial aggregate appeared complete: %+v", metric)
+	}
+}
+
+func TestK8sDeploymentPublishesResourcesWhileHTTPPending(t *testing.T) {
+	m := newK8sDeploymentModel(k8sDeploymentRequest{Namespace: "shop", Deployment: "api", From: "10m"})
+	httpID, firstContext := m.httpLoadID, m.request.ctx
+	metric := k8sPodMetric{latest: 1, at: time.Now()}
+	updated, _ := m.Update(k8sDeploymentLoadedMsg{loadID: m.loadID, data: k8sDeploymentData{cpu: map[string]k8sPodMetric{"api-abc-abc10": metric}}})
+	m = updated.(k8sDeploymentModel)
+	if m.loading || !m.httpPending || m.data.cpu["api-abc-abc10"].latest != 1 {
+		t.Fatal("resource metrics were held behind optional HTTP queries")
+	}
+	updated, _ = m.Update(k8sRefreshMsg{})
+	m = updated.(k8sDeploymentModel)
+	if firstContext.Err() != nil {
+		t.Fatal("resource refresh canceled pending HTTP queries")
+	}
+	updated, _ = m.Update(k8sDeploymentHTTPMsg{loadID: httpID, requests: map[string]k8sPodMetric{"api-abc-abc10": metric}})
+	m = updated.(k8sDeploymentModel)
+	if m.data.requests["api-abc-abc10"].latest != 1 {
+		t.Fatal("slow HTTP result was discarded")
+	}
+}
+
 func TestK8sDeploymentErrorsKeepFirstStatusLabelPerPod(t *testing.T) {
 	now := time.Now().UTC().Truncate(30 * time.Second).Unix()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -272,9 +564,11 @@ func TestK8sDeploymentErrorsKeepFirstStatusLabelPerPod(t *testing.T) {
 		case "/prometheus/api/v1/query_range":
 			expression := r.URL.Query().Get("query")
 			result := fmt.Sprintf(`{"metric":{"k8s.pod.name":"web-abc-abc10"},"values":[[%d,"10"]]},{"metric":{"k8s.pod.name":"web-abc-abc11"},"values":[[%d,"10"]]}`, now, now)
-			if strings.Contains(expression, `http.response.status_code=~"5.."`) {
+			if strings.Contains(expression, `"http.response.status_code"=~"5.."`) && strings.Contains(expression, `"status"=~"5.."`) {
+				result = fmt.Sprintf(`{"metric":{"k8s.pod.name":"web-abc-abc10"},"values":[[%d,"2"]]},{"metric":{"k8s.pod.name":"web-abc-abc11"},"values":[[%d,"3"]]}`, now, now)
+			} else if strings.Contains(expression, `"http.response.status_code"=~"5.."`) {
 				result = fmt.Sprintf(`{"metric":{"k8s.pod.name":"web-abc-abc10"},"values":[[%d,"2"]]}`, now)
-			} else if strings.Contains(expression, `status=~"5.."`) {
+			} else if strings.Contains(expression, `"status"=~"5.."`) {
 				result = fmt.Sprintf(`{"metric":{"k8s.pod.name":"web-abc-abc11"},"values":[[%d,"3"]]}`, now)
 			}
 			_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[%s]}}`, result)
@@ -391,8 +685,8 @@ func TestK8sChartKeepsFetchedWindowAcrossRedraws(t *testing.T) {
 		at:        end,
 		windowEnd: end,
 	}
-	first := podChart("CPU", metric, "payment", "1h", end.Add(2*time.Second), 80, true)
-	second := podChart("CPU", metric, "payment", "1h", end.Add(12*time.Second), 80, true)
+	first := podChart("CPU", metric, "payment", "1h", end.Add(2*time.Second), 80, true, time.UTC)
+	second := podChart("CPU", metric, "payment", "1h", end.Add(12*time.Second), 80, true, time.UTC)
 	if first != second {
 		t.Fatal("chart shifted while no new metric response arrived")
 	}
@@ -407,7 +701,7 @@ func TestK8sResourceChartsRenderUsageOnly(t *testing.T) {
 		cpu    bool
 	}{{"CPU", []float64{0.002, 0.003, 0.0015, 0.0025}, true}, {"Memory", []float64{500 << 20, 600 << 20, 550 << 20, 700 << 20}, false}} {
 		metric := k8sPodMetric{times: times, values: test.values, latest: test.values[3], at: at, windowEnd: at}
-		view := podChart(test.name, metric, "payment", "1h", at, 80, test.cpu)
+		view := podChart(test.name, metric, "payment", "1h", at, 80, test.cpu, time.UTC)
 		if strings.Contains(view, "Request") || strings.Contains(view, "Limit") || strings.Contains(view, "No samples") {
 			t.Fatalf("%s usage chart contains reference data or lacks samples: %q", test.name, view)
 		}

@@ -8,6 +8,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +35,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 )
 
-// K8sCmd groups the Kubernetes telemetry commands. It does not contact the Kubernetes API.
+// K8sCmd groups the Kubernetes telemetry commands.
 var K8sCmd = &cobra.Command{
 	Use:   "k8s",
 	Short: "Inspect Kubernetes telemetry stored in Parseable",
@@ -158,7 +159,7 @@ func runK8sPod(cmd *cobra.Command, args []string) error {
 	if strings.TrimSpace(namespace) == "" {
 		return newCLIError(ErrorInvalidInput, "--namespace is required", nil)
 	}
-	if _, err := parseTimeStr(from); err != nil {
+	if _, _, err := k8sMetricWindow(from); err != nil {
 		return newCLIError(ErrorInvalidInput, "invalid --from value", err)
 	}
 	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
@@ -205,6 +206,7 @@ func resolveK8sContext(explicit string, mappings map[string]config.K8sContext) (
 type k8sPodRequest struct {
 	Profile                config.Profile
 	client                 *internalHTTP.HTTPClient
+	ctx                    context.Context
 	Mapping                config.K8sContext
 	Context                string
 	Namespace              string
@@ -215,11 +217,21 @@ type k8sPodRequest struct {
 
 // k8sPodMetric keeps sample times alongside values so charts retain gaps.
 type k8sPodMetric struct {
-	values    []float64
-	times     []time.Time
-	latest    float64
-	at        time.Time
-	windowEnd time.Time
+	values            []float64
+	times             []time.Time
+	latest            float64
+	at                time.Time
+	windowStart       time.Time
+	windowEnd         time.Time
+	query             string
+	sourceQueries     []string
+	err               error
+	pending           bool
+	coverage          int
+	total             int
+	coverageKnown     bool
+	suppressPercent   bool
+	timestampMismatch bool
 }
 
 func escapeK8sPromQLLabel(value string) string {
@@ -235,9 +247,13 @@ func fetchK8sPodUsageMetric(request k8sPodRequest, name string) (k8sPodMetric, e
 }
 
 func k8sPodSelector(request k8sPodRequest, name, extraMatcher string) string {
-	selector := name + `{k8s.pod.name="` + escapeK8sPromQLLabel(request.Pod) + `",k8s.namespace.name="` + escapeK8sPromQLLabel(request.Namespace) + `"`
+	selector := "{"
+	if name != "" {
+		selector += strconv.Quote(name) + ","
+	}
+	selector += `"k8s.pod.name"="` + escapeK8sPromQLLabel(request.Pod) + `","k8s.namespace.name"="` + escapeK8sPromQLLabel(request.Namespace) + `"`
 	if request.Mapping.ClusterName != "" {
-		selector += `,k8s.cluster.name="` + escapeK8sPromQLLabel(request.Mapping.ClusterName) + `"`
+		selector += `,"k8s.cluster.name"="` + escapeK8sPromQLLabel(request.Mapping.ClusterName) + `"`
 	}
 	if extraMatcher != "" {
 		selector += "," + extraMatcher
@@ -247,7 +263,7 @@ func k8sPodSelector(request k8sPodRequest, name, extraMatcher string) string {
 
 // fetchK8sPodMetricExpression reads one pod's PromQL series from Parseable.
 func fetchK8sPodMetricExpression(request k8sPodRequest, expression string) (k8sPodMetric, error) {
-	var metric k8sPodMetric
+	metric := k8sPodMetric{query: expression}
 	start, end := request.windowStart, request.windowEnd
 	if end.IsZero() {
 		var err error
@@ -256,7 +272,7 @@ func fetchK8sPodMetricExpression(request k8sPodRequest, expression string) (k8sP
 			return metric, err
 		}
 	}
-	metric.windowEnd = end
+	metric.windowStart, metric.windowEnd = start, end
 	params := url.Values{}
 	params.Set("query", expression)
 	params.Set("stream", request.Mapping.MetricsDataset)
@@ -267,7 +283,7 @@ func fetchK8sPodMetricExpression(request k8sPodRequest, expression string) (k8sP
 	if err != nil {
 		return metric, err
 	}
-	req, err := http.NewRequest(http.MethodGet, endpoint+"?"+params.Encode(), nil)
+	req, err := http.NewRequestWithContext(k8sRequestContext(request.ctx), http.MethodGet, endpoint+"?"+params.Encode(), nil)
 	if err != nil {
 		return metric, err
 	}
@@ -288,7 +304,7 @@ func fetchK8sPodMetricExpression(request k8sPodRequest, expression string) (k8sP
 		return metric, fmt.Errorf("metrics query failed: %s", result.Error)
 	}
 	for _, series := range result.Data.Result {
-		candidate := k8sPodMetric{windowEnd: end}
+		candidate := k8sPodMetric{windowStart: start, windowEnd: end, query: expression}
 		for _, point := range series.Values {
 			if len(point) != 2 {
 				continue
@@ -363,6 +379,12 @@ type k8sPodLoadedMsg struct {
 	metricErr error
 }
 
+type k8sPodExtrasMsg struct {
+	loadID uint64
+	extra  k8sPodExtraMetrics
+	err    error
+}
+
 type k8sRefreshMsg time.Time
 
 func k8sRefreshTick() tea.Cmd {
@@ -371,35 +393,76 @@ func k8sRefreshTick() tea.Cmd {
 
 // k8sPodModel holds the current pod readings and terminal navigation state.
 type k8sPodModel struct {
-	request   k8sPodRequest
-	loadID    uint64
-	loading   bool
-	metricErr error
-	cpu       k8sPodMetric
-	memory    k8sPodMetric
-	extra     k8sPodExtraMetrics
-	width     int
-	height    int
-	scroll    int
-	updatedAt time.Time
+	request        k8sPodRequest
+	cancelLoad     context.CancelFunc
+	extraCancel    context.CancelFunc
+	extraLoadID    uint64
+	extrasPending  bool
+	extrasReady    bool
+	editorOpen     bool
+	loadID         uint64
+	loading        bool
+	metricErr      error
+	cpu            k8sPodMetric
+	memory         k8sPodMetric
+	extra          k8sPodExtraMetrics
+	width          int
+	height         int
+	scroll         int
+	showQueries    bool
+	querySelection int
+	copyNotice     string
+	showIST        bool
+	updatedAt      time.Time
+}
+
+var k8sIST = time.FixedZone("IST", 5*60*60+30*60)
+
+func k8sDashboardLocation(showIST bool) *time.Location {
+	if showIST {
+		return k8sIST
+	}
+	return time.UTC
 }
 
 func newK8sPodModel(request k8sPodRequest) k8sPodModel {
 	request.client = k8sMetricsClient(request.Profile, request.client)
-	return k8sPodModel{request: request, loadID: 1, loading: true, width: 100, height: 25}
+	ctx, cancel := context.WithCancel(context.Background())
+	request.ctx = ctx
+	return k8sPodModel{request: request, cancelLoad: cancel, extraCancel: cancel, extraLoadID: 1, extrasPending: true, loadID: 1, loading: true, width: 100, height: 25}
 }
 
-func (m k8sPodModel) Init() tea.Cmd { return tea.Batch(m.load(), k8sRefreshTick()) }
+func (m *k8sPodModel) resetLoadContext() {
+	if m.cancelLoad != nil {
+		m.cancelLoad()
+	}
+	m.request.ctx, m.cancelLoad = context.WithCancel(context.Background())
+}
 
-func (m k8sPodModel) load() tea.Cmd {
+func (m *k8sPodModel) preparePodRefresh(includeExtras bool) {
+	if includeExtras {
+		m.resetLoadContext()
+		m.extraCancel, m.extraLoadID, m.extrasPending = m.cancelLoad, m.loadID, true
+		return
+	}
+	m.request.ctx, m.cancelLoad = context.WithCancel(context.Background())
+}
+
+func (m k8sPodModel) Init() tea.Cmd { return tea.Batch(m.load(true), k8sRefreshTick()) }
+
+func (m k8sPodModel) load(includeExtras bool) tea.Cmd {
 	request := m.request
 	loadID := m.loadID
-	return func() tea.Msg {
+	start, end, err := k8sMetricWindow(request.From)
+	if err != nil {
+		return func() tea.Msg { return k8sPodLoadedMsg{loadID: loadID, metricErr: err} }
+	}
+	request.windowStart, request.windowEnd = start, end
+	resources := func() tea.Msg {
 		var cpu, memory k8sPodMetric
-		var extra k8sPodExtraMetrics
-		var cpuErr, memoryErr, extraErr error
+		var cpuErr, memoryErr error
 		var group sync.WaitGroup
-		group.Add(3)
+		group.Add(2)
 		go func() {
 			defer group.Done()
 			cpu, cpuErr = fetchK8sPodUsageMetric(request, "k8s.pod.cpu.usage")
@@ -408,36 +471,82 @@ func (m k8sPodModel) load() tea.Cmd {
 			defer group.Done()
 			memory, memoryErr = fetchK8sPodUsageMetric(request, "k8s.pod.memory.usage")
 		}()
-		go func() {
-			defer group.Done()
-			extra, extraErr = fetchK8sPodExtras(request)
-		}()
 		group.Wait()
-		return k8sPodLoadedMsg{loadID: loadID, cpu: cpu, memory: memory, extra: extra, metricErr: errors.Join(cpuErr, memoryErr, extraErr)}
+		return k8sPodLoadedMsg{loadID: loadID, cpu: cpu, memory: memory, metricErr: errors.Join(cpuErr, memoryErr)}
 	}
+	if !includeExtras {
+		return resources
+	}
+	extras := func() tea.Msg {
+		extra, err := fetchK8sPodExtras(request)
+		return k8sPodExtrasMsg{loadID: m.extraLoadID, extra: extra, err: err}
+	}
+	return tea.Batch(resources, extras)
 }
 
 func (m k8sPodModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		m.width, m.height = max(20, msg.Width), max(6, msg.Height)
+		m.width, m.height = max(1, msg.Width), max(3, msg.Height)
 	case k8sPodLoadedMsg:
 		if msg.loadID != m.loadID {
 			return m, nil
 		}
 		m.loading = false
-		m.cpu, m.memory, m.extra, m.metricErr = msg.cpu, msg.memory, msg.extra, msg.metricErr
+		m.cpu, m.memory = msg.cpu, msg.memory
+		m.metricErr = errors.Join(m.metricErr, msg.metricErr)
 		m.updatedAt = time.Now()
+	case k8sPodExtrasMsg:
+		if msg.loadID != m.extraLoadID {
+			return m, nil
+		}
+		m.extrasPending = false
+		m.extrasReady = true
+		m.extraCancel = nil
+		m.extra = msg.extra
+		m.metricErr = errors.Join(m.metricErr, msg.err)
+	case k8sPromQLCopiedMsg:
+		m.copyNotice = "Copied " + msg.label
+		if msg.err != nil {
+			m.copyNotice = "Copy failed: " + msg.err.Error()
+		}
+	case k8sPromQLEditorClosedMsg:
+		m.editorOpen = false
+		m.copyNotice = ""
+		if msg.err != nil {
+			m.copyNotice = "PromQL editor: " + msg.err.Error()
+		}
+		if profile, client, err := reloadK8sMetricsClient(m.request.Mapping.Profile); err == nil {
+			m.request.Profile, m.request.client = profile, client
+		} else {
+			m.copyNotice = "Reload profile: " + err.Error()
+			return m, nil
+		}
+		m.loadID++
+		m.loading, m.metricErr = true, nil
+		m.preparePodRefresh(true)
+		return m, m.load(true)
 	case k8sRefreshMsg:
+		if m.editorOpen {
+			return m, k8sRefreshTick()
+		}
 		if m.loading {
 			return m, k8sRefreshTick()
 		}
-		m.loading = true
+		includeExtras := !m.extrasPending
+		m.loading, m.metricErr = true, nil
 		m.loadID++
-		return m, tea.Batch(m.load(), k8sRefreshTick())
+		m.preparePodRefresh(includeExtras)
+		return m, tea.Batch(m.load(includeExtras), k8sRefreshTick())
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "q", "esc", "ctrl+c":
+			if m.cancelLoad != nil {
+				m.cancelLoad()
+			}
+			if m.extraCancel != nil {
+				m.extraCancel()
+			}
 			return m, tea.Quit
 		case "up", "k":
 			m.scroll = max(0, m.scroll-1)
@@ -448,14 +557,61 @@ func (m k8sPodModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "pgdown", "ctrl+f":
 			m.scroll += max(1, m.height-7)
 		case "r":
+			if m.loading {
+				return m, nil
+			}
+			includeExtras := !m.extrasPending
 			m.loading, m.metricErr = true, nil
 			m.loadID++
-			return m, m.load()
+			m.preparePodRefresh(includeExtras)
+			return m, m.load(includeExtras)
+		case "v":
+			m.showQueries = !m.showQueries
+			m.copyNotice = ""
+		case "T":
+			m.showIST = !m.showIST
+		case "tab":
+			if m.showQueries {
+				if count := len(k8sPodQueries(m)); count > 0 {
+					m.querySelection = (m.querySelection + 1) % count
+				}
+				m.copyNotice = ""
+			}
+		case "y":
+			if m.showQueries {
+				if item := selectedK8sPromQL(k8sPodQueries(m), m.querySelection); item.query != "" {
+					return m, copyK8sPromQL(item)
+				}
+			}
+		case "P":
+			if m.showQueries {
+				if item := selectedK8sPromQL(k8sPodQueries(m), m.querySelection); item.query != "" {
+					if m.cancelLoad != nil {
+						m.cancelLoad()
+					}
+					if m.extraCancel != nil {
+						m.extraCancel()
+					}
+					m.loadID++
+					m.extraLoadID++
+					m.loading, m.extrasPending, m.editorOpen = false, false, true
+					return m, openK8sPromQLEditor(m.request.Mapping.Profile, m.request.Mapping.MetricsDataset, m.request.From, item)
+				}
+			}
 		case "1", "2", "3", "4", "5":
 			m.request.From = k8sDashboardRanges[msg.String()[0]-'1']
+			m.cpu, m.memory, m.extra = k8sPodMetric{}, k8sPodMetric{}, k8sPodExtraMetrics{}
+			m.updatedAt = time.Time{}
 			m.loading, m.metricErr, m.scroll = true, nil, 0
 			m.loadID++
-			return m, m.load()
+			if m.extraCancel != nil {
+				m.extraCancel()
+			}
+			m.extrasPending = false
+			m.extrasReady = false
+			m.resetLoadContext()
+			m.extraCancel, m.extraLoadID, m.extrasPending = m.cancelLoad, m.loadID, true
+			return m, m.load(true)
 		}
 	}
 	return m, nil
@@ -501,11 +657,15 @@ var _ tea.Model = k8sPodModel{}
 // View renders a scrollable pod dashboard. All values come from Parseable.
 func (m k8sPodModel) View() string {
 	p := ui.Active
-	width := max(30, m.width)
+	location := k8sDashboardLocation(m.showIST)
+	width := max(1, m.width)
+	if width < 30 {
+		return truncateK8sLine("PB Kubernetes pod: widen terminal", width)
+	}
 	muted := lipgloss.NewStyle().Foreground(p.Mute)
 	updated := "loading"
 	if !m.updatedAt.IsZero() {
-		updated = m.updatedAt.UTC().Format("15:04:05 UTC")
+		updated = m.updatedAt.In(location).Format("03:04:05 PM MST")
 	}
 	header := []string{
 		lipgloss.NewStyle().Foreground(p.Accent).Bold(true).Render("PB  /  KUBERNETES  /  POD"),
@@ -521,15 +681,41 @@ func (m k8sPodModel) View() string {
 		if width >= 88 {
 			cardWidth = (width - 2) / 2
 		}
+		var queries []k8sPromQLItem
+		if m.showQueries {
+			queries = k8sPodQueries(m)
+		}
+		selected := m.querySelection
+		if len(queries) > 0 {
+			selected %= len(queries)
+		}
 		var summaries, charts []string
 		pod := m.request.Pod
 		if !m.cpu.at.IsZero() {
-			summaries = append(summaries, deploymentSummary("CPU", m.cpu, m.extra.cpuRequest, m.extra.cpuLimit, true, cardWidth))
-			charts = append(charts, podChart("CPU", m.cpu, pod, m.request.From, m.updatedAt, cardWidth, true))
+			request, limit := m.extra.cpuRequest, m.extra.cpuLimit
+			request.pending, limit.pending = !m.extrasReady, !m.extrasReady
+			limit.suppressPercent = !limit.at.Equal(m.cpu.at)
+			limit.timestampMismatch = limit.suppressPercent
+			summary := deploymentSummary("CPU", m.cpu, request, limit, true, cardWidth)
+			summaries = append(summaries, summary)
+			chart := podChart("CPU", m.cpu, pod, m.request.From, m.updatedAt, cardWidth, true, location)
+			if m.showQueries {
+				chart = appendK8sPromQLPanels(chart, cardWidth, queries, selected, "CPU usage")
+			}
+			charts = append(charts, chart)
 		}
 		if !m.memory.at.IsZero() {
-			summaries = append(summaries, deploymentSummary("Memory", m.memory, m.extra.memoryRequest, m.extra.memoryLimit, false, cardWidth))
-			charts = append(charts, podChart("Memory", m.memory, pod, m.request.From, m.updatedAt, cardWidth, false))
+			request, limit := m.extra.memoryRequest, m.extra.memoryLimit
+			request.pending, limit.pending = !m.extrasReady, !m.extrasReady
+			limit.suppressPercent = !limit.at.Equal(m.memory.at)
+			limit.timestampMismatch = limit.suppressPercent
+			summary := deploymentSummary("Memory", m.memory, request, limit, false, cardWidth)
+			summaries = append(summaries, summary)
+			chart := podChart("Memory", m.memory, pod, m.request.From, m.updatedAt, cardWidth, false, location)
+			if m.showQueries {
+				chart = appendK8sPromQLPanels(chart, cardWidth, queries, selected, "Memory usage")
+			}
+			charts = append(charts, chart)
 		}
 		body = appendDeploymentPanels(body, summaries, width)
 		body = append(body, "")
@@ -544,24 +730,47 @@ func (m k8sPodModel) View() string {
 			body = append(body, "", lipgloss.NewStyle().Foreground(p.Text).Bold(true).Render("Requests"), "")
 			var requestCards []string
 			if !m.extra.requests.at.IsZero() {
-				requestCards = append(requestCards, k8sSignalCard("Requests/s", m.extra.requests, cardWidth, m.request.From, m.updatedAt, "req/s"))
+				card := k8sSignalCard("Requests/s", m.extra.requests, cardWidth, m.request.From, m.updatedAt, "req/s", location)
+				if m.showQueries {
+					card = appendK8sPromQLPanels(card, cardWidth, queries, selected, "Requests/s")
+				}
+				requestCards = append(requestCards, card)
 			}
-			if !m.extra.errors.at.IsZero() {
-				requestCards = append(requestCards, k8sSignalCard("5xx errors/s", m.extra.errors, cardWidth, m.request.From, m.updatedAt, "err/s"))
+			if m.extra.errors.query != "" {
+				card := k8sSignalCard("5xx errors/s", m.extra.errors, cardWidth, m.request.From, m.updatedAt, "err/s", location)
+				if m.showQueries {
+					card = appendK8sPromQLPanels(card, cardWidth, queries, selected, "5xx errors/s")
+				}
+				requestCards = append(requestCards, card)
 			}
 			if !m.extra.latency.at.IsZero() {
-				requestCards = append(requestCards, k8sSignalCard(m.extra.latencyTitle, m.extra.latency, cardWidth, m.request.From, m.updatedAt, "ms"))
+				card := k8sSignalCard(m.extra.latencyTitle, m.extra.latency, cardWidth, m.request.From, m.updatedAt, "ms", location)
+				if m.showQueries {
+					card = appendK8sPromQLPanels(card, cardWidth, queries, selected, m.extra.latencyTitle)
+				}
+				requestCards = append(requestCards, card)
 			}
 			body = appendK8sCards(body, requestCards, width)
 		}
 	}
-	footerText := "1–5 range   ↑↓ scroll   r refresh   q back"
-	footer := muted.Render(truncateK8sLine(footerText, width))
-	height := max(6, m.height)
-	if len(header) > height-2 {
-		header = header[:height-2]
+	footerText := "1–5 range   Shift+T UTC/IST   v view PromQL   ↑↓ scroll   r refresh   q back"
+	if m.showQueries {
+		queries := k8sPodQueries(m)
+		footerText = "No PromQL available   v hide   q back"
+		if len(queries) > 0 {
+			selected := k8sPromQLSelectedIndex(queries, m.querySelection)
+			footerText = fmt.Sprintf("%d/%d %s   Tab select   y copy   Shift+P edit   Shift+T UTC/IST   ↑↓ scroll   v hide", selected+1, len(queries), queries[selected].label)
+		}
 	}
-	visible := max(0, height-len(header)-2)
+	if m.copyNotice != "" {
+		footerText = m.copyNotice + "   ·   " + footerText
+	}
+	footer := muted.Render(truncateK8sLine(footerText, width))
+	height := max(3, m.height)
+	if len(header) > height-3 {
+		header = header[:height-3]
+	}
+	visible := max(1, height-len(header)-2)
 	maxScroll := max(0, len(body)-visible)
 	scroll := min(m.scroll, maxScroll)
 	end := min(len(body), scroll+visible)
@@ -606,9 +815,15 @@ func podControls(m k8sPodModel) string {
 	return strings.Join(ranges, " ")
 }
 
-func k8sSignalCard(name string, metric k8sPodMetric, width int, span string, end time.Time, unit string) string {
-	title := fmt.Sprintf("%s · %.2f %s", name, metric.latest, unit)
-	return k8sResourceChart(title, map[string]k8sPodMetric{"signal": metric}, []string{"signal"}, "total", true, span, end, width, unit, 1, false)
+func k8sSignalCard(name string, metric k8sPodMetric, width int, span string, end time.Time, unit string, location *time.Location) string {
+	title := name
+	if !metric.at.IsZero() {
+		title = fmt.Sprintf("%s · %.2f %s", name, metric.latest, unit)
+	}
+	if k8sMetricStale(metric) {
+		title += " (stale)"
+	}
+	return k8sResourceChart(title, map[string]k8sPodMetric{"signal": metric}, []string{"signal"}, "total", true, span, end, width, unit, 1, false, location)
 }
 
 func appendK8sCards(body, cards []string, width int) []string {

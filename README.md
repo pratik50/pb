@@ -251,6 +251,14 @@ pb promql run "http_requests_total" --dataset otel_metrics --from=1h -i
 ```
 
 Panels: Dataset, Query, Time, Step, and Table. Press Space on the Step panel to toggle between range and instant mode.
+In the Query panel, press `Ctrl+B` and `Enter` to open the builder. Choose a
+metric, then select a label and press `Enter` on a value to add it. To match several values for one
+label, mark them with `Space` and press `Enter` to apply. Repeat for more labels,
+then press `Ctrl+R` to run. Reopening the builder keeps the current metric,
+filters, and surrounding expression. To change a label, highlight it in the
+Labels column and press `Ctrl+X` to remove its matcher, then choose another.
+Press `Ctrl+N` in the builder to start a new query and choose a different metric.
+`Esc` restores the query you had before opening the builder.
 
 ```bash
 pb promql run "rate(http_requests_total[5m])" --dataset otel_metrics --from=1h --step=1m
@@ -360,7 +368,13 @@ The pod dashboard shows CPU, memory, resource requests and limits, and HTTP
 request rate, 5xx rate, and latency when those metrics are available.
 Deployment and StatefulSet dashboards show pod series with total, average,
 minimum, and maximum controls. They refresh every 15 seconds; press `r` to
-refresh.
+refresh. Press `v` to show each available metric's PromQL in its own bordered
+panel below its reading or chart. Press `Tab` to select a query, `y` to copy
+it, or `Shift+P` to open it in the PromQL editor with the same profile, dataset,
+time range, and step. Press `Shift+T` to switch dashboard times between UTC and
+IST; times use a 12-hour clock. Press `v` to hide the panels. Workload totals
+and averages are calculated by pb from the per-pod series returned by those
+queries.
 
 ### Open dashboards from k9s
 
