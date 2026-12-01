@@ -214,7 +214,7 @@ func TestMixedDurationBucketsUseCommonMilliseconds(t *testing.T) {
 			bounds = []string{"100", "200", "+Inf"}
 			pod = "web-abc-abc11"
 		}
-		_, _ = w.Write([]byte(fmt.Sprintf(`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"k8s.pod.name":"%s","le":"%s"},"values":[[%d,"5"]]},{"metric":{"k8s.pod.name":"%s","le":"%s"},"values":[[%d,"10"]]},{"metric":{"k8s.pod.name":"%s","le":"%s"},"values":[[%d,"10"]]}]}}`, pod, bounds[0], now.Unix(), pod, bounds[1], now.Unix(), pod, bounds[2], now.Unix())))
+		_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"k8s.pod.name":"%s","le":"%s"},"values":[[%d,"5"]]},{"metric":{"k8s.pod.name":"%s","le":"%s"},"values":[[%d,"10"]]},{"metric":{"k8s.pod.name":"%s","le":"%s"},"values":[[%d,"10"]]}]}}`, pod, bounds[0], now.Unix(), pod, bounds[1], now.Unix(), pod, bounds[2], now.Unix())
 	}))
 	defer server.Close()
 	request := k8sDeploymentRequest{Profile: config.Profile{URL: server.URL, Username: "admin", Password: "admin"}, Mapping: config.K8sContext{MetricsDataset: "metrics"}, Namespace: "shop", Deployment: "web", From: "10m", windowStart: now.Add(-10 * time.Minute), windowEnd: now}

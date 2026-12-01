@@ -375,7 +375,6 @@ type k8sPodLoadedMsg struct {
 	loadID    uint64
 	cpu       k8sPodMetric
 	memory    k8sPodMetric
-	extra     k8sPodExtraMetrics
 	metricErr error
 }
 

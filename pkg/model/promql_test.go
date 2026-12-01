@@ -233,7 +233,7 @@ func TestBuilderKeepsDraftAcrossMultipleFilters(t *testing.T) {
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	m = updated.(PromqlModel)
 	if m.overlay != overlayNone || m.query.Value() != previous {
-		t.Fatal("cancelling builder should leave the editor query unchanged")
+		t.Fatal("canceling builder should leave the editor query unchanged")
 	}
 }
 
